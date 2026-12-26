@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-payment-stripe",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "Stripe payments for Kinetik: holds, final capture, refunds and verified webhooks.",
   "type": "module",
   "license": "MIT",

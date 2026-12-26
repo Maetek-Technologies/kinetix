@@ -1,5 +1,12 @@
 # @maetek/kinetik-eventbus-redis
 
+## 0.3.3
+
+### Patch Changes
+
+- Updated dependencies [692d28f]
+  - @maetek/kinetik-core@0.9.0
+
 ## 0.3.2
 
 ### Patch Changes

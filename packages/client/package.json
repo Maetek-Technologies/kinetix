@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-client",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Typed TypeScript client for the Kinetik API, with live updates and automatic reconnection. For web, Tauri and server apps.",
   "type": "module",
   "license": "MIT",

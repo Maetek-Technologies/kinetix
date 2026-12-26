@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-customer-app",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "private": true,
   "description": "Tauri v2 Customer / Rider app built with React 19, Vite 6, @maetek/kinetik-react, and @maetek/kinetik-ui.",
   "type": "module",

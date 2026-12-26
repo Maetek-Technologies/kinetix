@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-server",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "HTTP and live-update server for Kinetik: quotes, checkout sessions, payments and customer accounts. Built on Hono.",
   "type": "module",
   "license": "MIT",

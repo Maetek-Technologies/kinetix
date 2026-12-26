@@ -172,6 +172,8 @@ export interface SaveSessionTelemetryOptions {
 export interface StorageHealthResult {
   ok: boolean;
   missingTables?: string[];
+  /** Required columns absent from existing tables, as `"table.column"`. */
+  missingColumns?: string[];
   message?: string;
 }
 
@@ -496,6 +498,13 @@ export type KinetikStreamEventType =
   | 'session.transitioned'
   | 'session.unavailable'
   | 'session.telemetry'
+  /** A back-office caller changed `session.metadata` (no state transition). */
+  | 'session.metadata_updated'
+  /**
+   * Stream-level frame written by the server just before it closes an SSE stream whose credential
+   * expired or was revoked. Never published on the event bus and never replayed.
+   */
+  | 'stream.auth_expired'
   | 'dispatch.requested'
   | 'payment.updated'
   | 'notification.sent';

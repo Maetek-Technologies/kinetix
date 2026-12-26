@@ -157,4 +157,60 @@ describe('rule invariant checks and regression comparison', () => {
     });
     expect(relaxed.ok).toBe(true);
   });
+
+  it('reports caller-supplied invalid scenarios as INVALID_SCENARIO without a duplicate MISSING_SCENARIO', () => {
+    const scenarios = [
+      { id: 'short', cart: { quantity: 1, inputs: {}, metrics: { distanceMiles: 2 } } },
+      { id: 'long', cart: { quantity: 1, inputs: {}, metrics: { distanceMiles: 10 } } },
+    ];
+    const invalidScenarios = [
+      { scenarioId: 'broken', message: 'cart: expected object', details: { index: 1 } },
+    ];
+
+    const report = checkRuleInvariants(product, baseline, scenarios, {
+      invalidScenarios,
+      monotonicity: [
+        { lowerScenarioId: 'short', higherScenarioId: 'long' },
+        { lowerScenarioId: 'short', higherScenarioId: 'broken' },
+        { lowerScenarioId: 'broken', higherScenarioId: 'long' },
+        { lowerScenarioId: 'short', higherScenarioId: 'absent' },
+      ],
+    });
+    expect(report.ok).toBe(false);
+    // Valid scenarios are still evaluated.
+    expect(report.scenariosEvaluated).toBe(2);
+    expect(report.results.map((r) => r.scenarioId)).toEqual(['short', 'long']);
+    expect(report.violations).toEqual([
+      {
+        code: 'INVALID_SCENARIO',
+        scenarioId: 'broken',
+        message: 'cart: expected object',
+        details: { index: 1 },
+      },
+      {
+        code: 'MISSING_SCENARIO',
+        scenarioId: 'absent',
+        message: 'Monotonicity check references missing scenario "absent"',
+      },
+    ]);
+
+    // Without invalid scenarios the report is unchanged.
+    const clean = checkRuleInvariants(product, baseline, scenarios, { invalidScenarios: [] });
+    expect(clean.ok).toBe(true);
+    expect(clean.violations).toEqual([]);
+
+    const regression = compareRuleSetRegression(product, baseline, baseline, scenarios, {
+      invalidScenarios,
+    });
+    expect(regression.ok).toBe(false);
+    expect(regression.scenariosEvaluated).toBe(2);
+    expect(regression.changedCount).toBe(0);
+    expect(regression.violationCount).toBe(1);
+    expect(regression.diffs.every((d) => !d.violated)).toBe(true);
+    expect(regression.invalidScenarios).toEqual(invalidScenarios);
+
+    const cleanRegression = compareRuleSetRegression(product, baseline, baseline, scenarios);
+    expect(cleanRegression.ok).toBe(true);
+    expect(cleanRegression).not.toHaveProperty('invalidScenarios');
+  });
 });

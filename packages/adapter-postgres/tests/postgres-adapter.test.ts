@@ -3768,6 +3768,62 @@ describe('PostgresStorageAdapter + @maetek/kinetik-server integration', () => {
     }
   });
 
+  it('reports a missing column as "table.column" in checkHealth() and recovers after migrations', async () => {
+    const client = new PGlite();
+    const db = drizzle(client, { schema: kinetikSchema });
+    try {
+      await bootstrapKinetikSchema(db);
+      const storage = new PostgresStorageAdapter({ db });
+      expect(await storage.checkHealth()).toEqual({ ok: true });
+
+      await db.execute(sql`ALTER TABLE kinetik_sessions DROP COLUMN created_at`);
+      const missingColumn = await storage.checkHealth();
+      expect(missingColumn).toEqual({
+        ok: false,
+        missingColumns: ['kinetik_sessions.created_at'],
+        message:
+          'Missing required Kinetik database columns: kinetik_sessions.created_at. Run Kinetik migrations before starting this release.',
+      });
+
+      // A missing table is reported once as a table, never as each of its columns.
+      await db.execute(sql`DROP TABLE kinetik_session_telemetry`);
+      const both = await storage.checkHealth();
+      expect(both.ok).toBe(false);
+      expect(both.missingTables).toEqual(['kinetik_session_telemetry']);
+      expect(both.missingColumns).toEqual(['kinetik_sessions.created_at']);
+      expect(both.message).toBe(
+        'Missing required Kinetik database tables: kinetik_session_telemetry. Missing required Kinetik database columns: kinetik_sessions.created_at. Run Kinetik migrations before starting this release.',
+      );
+
+      await bootstrapKinetikSchema(db);
+      expect(await storage.checkHealth()).toEqual({ ok: true });
+    } finally {
+      await client.close();
+    }
+  });
+
+  it('reads missing columns from array- and rows-shaped db.execute results', async () => {
+    type Db = ConstructorParameters<typeof PostgresStorageAdapter>[0]['db'];
+    const results: unknown[] = [
+      [],
+      { rows: [{ table_name: 'kinetik_sessions', column_name: 'created_at' }, { other: 1 }] },
+    ];
+    const queuedDb = { execute: async () => results.shift() } as unknown as Db;
+    expect(await new PostgresStorageAdapter({ db: queuedDb }).checkHealth()).toEqual({
+      ok: false,
+      missingColumns: ['kinetik_sessions.created_at'],
+      message:
+        'Missing required Kinetik database columns: kinetik_sessions.created_at. Run Kinetik migrations before starting this release.',
+    });
+
+    const badSecond: unknown[] = [[], { command: 'SELECT' }];
+    const badDb = { execute: async () => badSecond.shift() } as unknown as Db;
+    expect(await new PostgresStorageAdapter({ db: badDb }).checkHealth()).toEqual({
+      ok: false,
+      message: 'Unexpected database health check result shape',
+    });
+  });
+
   it('handles array-shaped db.execute results and query failures in checkHealth()', async () => {
     const arrayDb = {
       execute: async () => [{ name: 'kinetik_customers' }],

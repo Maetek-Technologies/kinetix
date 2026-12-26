@@ -1,26 +1,35 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AMBIGUOUS_REFUND_PAYLOAD_KEYS,
   CheckoutSessionSchema,
   type CheckoutWorkflow,
   CheckoutWorkflowSchema,
   type EnsurePaymentCustomerInput,
   KinetikValidationError,
   KinetikWorkflowError,
+  OPERATOR_METRICS_PAYLOAD_KEYS,
   type PaymentAdapter,
   type PaymentCustomerRecord,
   PendingTransitionSchema,
+  RESERVED_CONTEXT_KEYS,
   SessionMetadataSchema,
   type SessionPaymentEntry,
   SessionPaymentEntrySchema,
   SessionTelemetrySnapshotSchema,
+  StoredCheckoutWorkflowSchema,
   TransitionHistoryEntrySchema,
   WorkflowEffectTypeSchema,
+  auditWorkflowPublishRules,
   canTransition,
   createCheckoutSession,
+  findOperatorMetricsPayloadWarnings,
   findReservedContextKeys,
   getAvailableTransitions,
+  getBuiltInEffectParamKeys,
+  safeValidateStoredWorkflow,
   safeValidateWorkflow,
   transitionSession,
+  validateStoredWorkflow,
   validateWorkflow,
   validateWorkflowGraph,
 } from '../src/index';
@@ -2114,5 +2123,302 @@ describe('checkout workflow state machine', () => {
         }),
       ),
     ).toEqual([]);
+  });
+});
+
+describe('rideshare-test-5 remediation: refund payload rule, stored workflows, effect param hints', () => {
+  const buildRefundWorkflow = (
+    properties: Record<string, unknown> | undefined,
+    extra: Record<string, unknown> = {},
+  ): CheckoutWorkflow =>
+    ({
+      id: 'wf_refund_rule',
+      tenantId: 'tnt_1',
+      name: 'Refund rule',
+      version: 1,
+      initialState: 'Paid',
+      states: {
+        Paid: {
+          id: 'Paid',
+          label: 'Paid',
+          terminal: false,
+          uiStepSchema: { stepType: 'receipt' },
+          transitions: [
+            {
+              event: 'PARTIAL_REFUND',
+              target: 'Refunded',
+              allowedActors: ['admin'],
+              payloadSchema: properties ? { type: 'object', properties, ...extra } : undefined,
+              effects: [{ type: 'REFUND_PAYMENT' }],
+            },
+          ],
+        },
+        Refunded: {
+          id: 'Refunded',
+          label: 'Refunded',
+          terminal: true,
+          uiStepSchema: { stepType: 'cancelled' },
+          transitions: [],
+        },
+      },
+    }) as unknown as CheckoutWorkflow;
+
+  it('135: flags any number/integer payload property on a REFUND_PAYMENT transition without refundAmountMinor', () => {
+    for (const type of ['number', 'integer', ['integer', 'null']]) {
+      const wf = buildRefundWorkflow({ refundCents: { type }, reason: { type: 'string' } });
+      expect(validateWorkflowGraph(wf)).toEqual([
+        {
+          path: 'states.Paid.transitions[0].payloadSchema.properties.refundCents',
+          code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+          message: expect.stringContaining('"refundCents"'),
+        },
+      ]);
+    }
+    const parsed = safeValidateWorkflow(
+      buildRefundWorkflow({ refundCents: { type: 'integer' }, reason: { type: 'string' } }),
+    );
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues).toEqual([
+        expect.objectContaining({
+          path: 'states.Paid.transitions[0].payloadSchema.properties.refundCents',
+          code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+        }),
+      ]);
+    }
+
+    // The four legacy names stay flagged whatever type they declare.
+    expect(AMBIGUOUS_REFUND_PAYLOAD_KEYS).toEqual([
+      'amountMinor',
+      'amount',
+      'refundAmount',
+      'refundMinor',
+    ]);
+    for (const badKey of AMBIGUOUS_REFUND_PAYLOAD_KEYS) {
+      expect(
+        validateWorkflowGraph(buildRefundWorkflow({ [badKey]: { type: 'string' } })).map(
+          (issue) => issue.code,
+        ),
+      ).toEqual(['REFUND_PAYLOAD_AMOUNT_KEY']);
+    }
+
+    // Declaring refundAmountMinor, or no numbers at all, is fine.
+    expect(
+      validateWorkflowGraph(
+        buildRefundWorkflow({
+          refundAmountMinor: { type: 'integer' },
+          itemCount: { type: 'integer' },
+        }),
+      ),
+    ).toEqual([]);
+    expect(
+      validateWorkflowGraph(
+        buildRefundWorkflow({ reason: { type: 'string' }, urgent: { type: 'boolean' } }),
+      ),
+    ).toEqual([]);
+    expect(validateWorkflowGraph(buildRefundWorkflow(undefined))).toEqual([]);
+  });
+
+  it('138: publish-time rules are skipped for stored workflows and reported by auditWorkflowPublishRules', () => {
+    const legacy = buildRefundWorkflow(
+      { amountMinor: { type: 'integer' } },
+      { additionalProperties: false },
+    );
+
+    expect(validateWorkflowGraph(legacy).map((issue) => issue.code)).toEqual([
+      'REFUND_PAYLOAD_AMOUNT_KEY',
+    ]);
+    expect(validateWorkflowGraph(legacy, { rules: 'structural' })).toEqual([]);
+    expect(safeValidateWorkflow(legacy).success).toBe(false);
+    expect(() => validateWorkflow(legacy)).toThrow(KinetikValidationError);
+    expect(CheckoutWorkflowSchema.safeParse(legacy).success).toBe(false);
+    expect(StoredCheckoutWorkflowSchema.safeParse(legacy).success).toBe(true);
+    expect(safeValidateStoredWorkflow(legacy).success).toBe(true);
+    expect(auditWorkflowPublishRules(legacy)).toEqual(validateWorkflowGraph(legacy));
+    expect(
+      auditWorkflowPublishRules(buildRefundWorkflow({ refundAmountMinor: { type: 'integer' } })),
+    ).toEqual([]);
+
+    // Structural rules still apply to stored workflows.
+    const broken = { ...legacy, initialState: 'Nowhere' };
+    expect(safeValidateStoredWorkflow(broken).success).toBe(false);
+    expect(() => validateStoredWorkflow(broken)).toThrow(KinetikValidationError);
+
+    // A session can be created on the stored legacy workflow.
+    const stored = validateStoredWorkflow(legacy);
+    const { session } = createCheckoutSession(stored, {
+      id: 'ses_legacy',
+      productId: 'prod_1',
+      timestamp: '2026-12-26T10:00:00.000Z',
+    });
+    expect(session.currentState).toBe('Paid');
+
+    // refundAmountMinor is accepted although the pinned schema does not declare it and is closed.
+    const accepted = canTransition(stored, session, {
+      event: 'PARTIAL_REFUND',
+      actor: admin,
+      payload: { refundAmountMinor: 100 },
+    });
+    expect(accepted.allowed).toBe(true);
+    expect(
+      getAvailableTransitions(stored, session, admin, { refundAmountMinor: 100 }).map(
+        (t) => t.event,
+      ),
+    ).toEqual(['PARTIAL_REFUND']);
+    const moved = transitionSession(stored, session, {
+      event: 'PARTIAL_REFUND',
+      actor: admin,
+      payload: { refundAmountMinor: 100 },
+      timestamp: '2026-12-26T10:01:00.000Z',
+    });
+    expect(moved.session.history[0]?.payload).toEqual({ refundAmountMinor: 100 });
+
+    // Other undeclared keys are still refused.
+    const refused = canTransition(stored, session, {
+      event: 'PARTIAL_REFUND',
+      actor: admin,
+      payload: { refundCents: 100 },
+    });
+    expect(refused).toMatchObject({ allowed: false, code: 'INVALID_TRANSITION_PAYLOAD' });
+
+    // Transitions that do not refund get no such allowance.
+    const noRefund = validateStoredWorkflow({
+      ...legacy,
+      states: {
+        ...legacy.states,
+        Paid: {
+          ...legacy.states.Paid,
+          transitions: [{ ...legacy.states.Paid?.transitions[0], effects: [] }],
+        },
+      },
+    });
+    expect(
+      canTransition(noRefund, session, {
+        event: 'PARTIAL_REFUND',
+        actor: admin,
+        payload: { refundAmountMinor: 100 },
+      }),
+    ).toMatchObject({ allowed: false, code: 'INVALID_TRANSITION_PAYLOAD' });
+  });
+
+  it('127: findOperatorMetricsPayloadWarnings names transitions whose payloadSchema lacks the metric keys', () => {
+    expect(OPERATOR_METRICS_PAYLOAD_KEYS).toEqual([
+      'actualDistanceMiles',
+      'actualDurationMinutes',
+      'actualMetrics',
+    ]);
+    const build = (
+      properties: Record<string, unknown> | undefined,
+      params?: Record<string, unknown>,
+    ) =>
+      validateWorkflow({
+        id: 'wf_metrics',
+        tenantId: 'tnt_1',
+        name: 'Metrics',
+        version: 1,
+        initialState: 'InProgress',
+        states: {
+          InProgress: {
+            id: 'InProgress',
+            label: 'In progress',
+            uiStepSchema: { stepType: 'live_fulfillment' },
+            transitions: [
+              {
+                event: 'COMPLETE',
+                target: 'Done',
+                allowedActors: ['operator'],
+                payloadSchema: properties ? { type: 'object', properties } : undefined,
+                effects: [{ type: 'RECALCULATE_FINAL_QUOTE', ...(params ? { params } : {}) }],
+              },
+            ],
+          },
+          Done: {
+            id: 'Done',
+            label: 'Done',
+            terminal: true,
+            uiStepSchema: { stepType: 'receipt' },
+          },
+        },
+      });
+
+    expect(
+      findOperatorMetricsPayloadWarnings(
+        build({ distanceMiles: { type: 'number' } }, { allowOperatorMetrics: true }),
+      ),
+    ).toEqual([
+      {
+        path: 'states.InProgress.transitions[0].payloadSchema.properties',
+        code: 'OPERATOR_METRICS_PAYLOAD_KEYS',
+        message: expect.stringContaining(
+          'actualDistanceMiles, actualDurationMinutes, actualMetrics',
+        ),
+      },
+    ]);
+    expect(
+      findOperatorMetricsPayloadWarnings(
+        build({ actualDistanceMiles: { type: 'number' } }, { allowOperatorMetrics: true }),
+      ),
+    ).toEqual([]);
+    expect(
+      findOperatorMetricsPayloadWarnings(
+        build({ actualMetrics: { type: 'object' } }, { allowOperatorMetrics: true }),
+      ),
+    ).toEqual([]);
+    // No payloadSchema, or allowOperatorMetrics not set to true: nothing to warn about.
+    expect(
+      findOperatorMetricsPayloadWarnings(build(undefined, { allowOperatorMetrics: true })),
+    ).toEqual([]);
+    expect(
+      findOperatorMetricsPayloadWarnings(build({ distanceMiles: { type: 'number' } })),
+    ).toEqual([]);
+    expect(
+      findOperatorMetricsPayloadWarnings(
+        build({ distanceMiles: { type: 'number' } }, { allowOperatorMetrics: false }),
+      ),
+    ).toEqual([]);
+  });
+
+  it('136: cancellationFeeBasis is a server-managed context key', () => {
+    expect(RESERVED_CONTEXT_KEYS).toContain('cancellationFeeBasis');
+    expect(findReservedContextKeys({ cancellationFeeBasis: 'server' })).toEqual([
+      'cancellationFeeBasis',
+    ]);
+  });
+
+  it('128: unrecognized effect params name the allowed keys', () => {
+    const build = (effect: Record<string, unknown>) =>
+      ({
+        ...buildRefundWorkflow(undefined),
+        states: {
+          ...buildRefundWorkflow(undefined).states,
+          Refunded: { ...buildRefundWorkflow(undefined).states.Refunded, onEnterEffects: [effect] },
+        },
+      }) as unknown as CheckoutWorkflow;
+
+    expect(
+      validateWorkflowGraph(
+        build({ type: 'APPLY_CANCELLATION_POLICY', params: { noShowWait: 300 } }),
+      ),
+    ).toEqual([
+      {
+        path: 'states.Refunded.onEnterEffects[0].params.noShowWait',
+        code: 'INVALID_EFFECT_PARAMS',
+        message:
+          'Effect "APPLY_CANCELLATION_POLICY" has unrecognized param "noShowWait". Allowed params: mode, chargeActors, referenceState, freeWindowSeconds, feeMinor, noShowFeeMinor, noShowWaitSeconds, onEarlyNoShow, waitTimeSource, maxClockDriftSeconds, reason.',
+      },
+    ]);
+    expect(
+      validateWorkflowGraph(build({ type: 'COMMIT_INVENTORY', params: { sku: 'x' } })),
+    ).toEqual([
+      {
+        path: 'states.Refunded.onEnterEffects[0].params.sku',
+        code: 'INVALID_EFFECT_PARAMS',
+        message:
+          'Effect "COMMIT_INVENTORY" has unrecognized param "sku". Effect "COMMIT_INVENTORY" accepts no params.',
+      },
+    ]);
+    expect(getBuiltInEffectParamKeys('REFUND_PAYMENT')).toEqual(['amountMinor', 'reason']);
+    expect(getBuiltInEffectParamKeys('UNASSIGN_OPERATOR')).toEqual([]);
+    expect(getBuiltInEffectParamKeys('CUSTOM')).toBeUndefined();
   });
 });

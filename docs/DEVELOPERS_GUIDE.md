@@ -305,7 +305,7 @@ const inputCheck = validateProductInputs(product, {
 4. **`fees_and_taxes`** — Applies booking fees and percentage taxes. `add_percentage` with `basis: 'subtotal'` (default) always computes against the pre-fee subtotal (`base_rate + modifiers`), preventing fees from accidentally compounding into taxes.
 
 #### Supported Condition Operators
-`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `between`, `exists`, `within_polygon`, `within_radius_km` — composable via `all`, `any`, and `not` groups. Use `valueFromFact` to compare one fact against another at runtime (for example, `{ fact: 'actor.id', operator: 'eq', valueFromFact: 'session.operatorId' }`). Fact paths (e.g., `inputs.origin`, `metrics.distanceMiles`, `env.hourOfDay`) automatically block `__proto__`, `constructor`, and `prototype`.
+`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, `not_in`, `between`, `exists`, `within_polygon`, `within_radius_km` — composable via `all`, `any`, and `not` groups. `between` takes `[min, max]` and includes both ends; `env.hourOfDay` is a whole hour (`0`–`23`), so `between [7, 9]` also matches 9:00–9:59 (use `[7, 8]` to stop at 9:00). Use `valueFromFact` to compare one fact against another at runtime (for example, `{ fact: 'actor.id', operator: 'eq', valueFromFact: 'session.operatorId' }`). Fact paths (e.g., `inputs.origin`, `metrics.distanceMiles`, `env.hourOfDay`) automatically block `__proto__`, `constructor`, and `prototype`.
 
 #### Supported Actions
 - `reject`: `{ type: 'reject', code, message }` (eligibility phase only)
@@ -326,7 +326,7 @@ const inputCheck = validateProductInputs(product, {
 
 ### C. Checkout Workflow State Machines
 
-`validateWorkflow(workflow)` / `validateWorkflowGraph(workflow)` enforces **11 structural invariants**:
+`validateWorkflow(workflow)` / `validateWorkflowGraph(workflow)` enforces **10 structural rules** (1–10) and **1 publish-time rule** (11):
 1. `initialState` exists in `states`.
 2. Every key in `states` matches its node `id`.
 3. Every transition `target` exists in `states`.
@@ -335,11 +335,65 @@ const inputCheck = validateProductInputs(product, {
 6. Non-terminal states have at least one outgoing transition.
 7. Every state is reachable from `initialState` (forward BFS).
 8. Every non-terminal state can reach at least one terminal state (reverse BFS — prevents inescapable loops).
-9. Built-in workflow effect `params` match their strict schemas across `onEnterEffects`, `onExitEffects`, and `transitions` (unknown or misspelled keys fail with `INVALID_EFFECT_PARAMS`).
+9. Built-in workflow effect `params` match their strict schemas across `onEnterEffects`, `onExitEffects`, and `transitions` (unknown or misspelled keys fail with `INVALID_EFFECT_PARAMS`; the message lists the params that effect accepts, see [Built-in effect params](#built-in-effect-params)).
 10. `APPLY_CANCELLATION_POLICY.params.referenceState`, when provided, exists in `states` (fails with `UNKNOWN_EFFECT_REFERENCE_STATE`).
-11. Transitions invoking `REFUND_PAYMENT` (directly or via target `onEnterEffects`) cannot declare ambiguous `payloadSchema` amount keys (`amountMinor`, `amount`, `refundAmount`, `refundMinor`) without `refundAmountMinor` (fails with `REFUND_PAYLOAD_AMOUNT_KEY`). Zod v4 `CheckoutWorkflowSchema.superRefine` preserves these workflow graph error codes on `ZodError.issues`.
+11. *Publish-time rule.* A transition invoking `REFUND_PAYMENT` (directly or via target `onEnterEffects`) may only declare a `number`/`integer` property in its `payloadSchema` if it also declares `refundAmountMinor`; otherwise it fails with `REFUND_PAYLOAD_AMOUNT_KEY`, because any other number is ignored and the whole charge would be refunded. (The legacy names `amountMinor`, `amount`, `refundAmount`, `refundMinor` are flagged whatever their type.)
+
+Zod v4 `CheckoutWorkflowSchema.superRefine` preserves these workflow graph error codes on `ZodError.issues`.
+
+**Stored versions are checked against the structural rules only.** Publish-time rules run when a workflow is published (`POST /v1/admin/workflows`, `POST /v1/admin/definitions/publish`) and in `kinetik validate`. A workflow version already in storage is re-checked with rules 1–10 only (`validateStoredWorkflow`, `StoredCheckoutWorkflowSchema`, or `validateWorkflowGraph(workflow, { rules: 'structural' })`), so a rule added in a later release never stops sessions on a version that was valid when it was published. A refund transition always accepts `refundAmountMinor` in its payload, even when the pinned `payloadSchema` does not list it. `auditWorkflowPublishRules(workflow)` returns what a stored version would fail if it were published today:
+
+```ts
+import { auditWorkflowPublishRules, type CheckoutWorkflow } from '@maetek/kinetik-core';
+
+export function reportLegacyWorkflow(stored: CheckoutWorkflow): void {
+  for (const issue of auditWorkflowPublishRules(stored)) {
+    console.warn(`${stored.id} v${stored.version}: [${issue.code}] ${issue.path}`);
+  }
+}
+```
+
+On a running server, `server.auditStoredDefinitions(tenantId)` runs the same check over every stored workflow version of a tenant and returns one `{ kind: 'workflow', id, version, issues }` entry (`StoredDefinitionAuditEntry`, `issues` as `{ code, path, message }`) per version that would fail today. It only reads and never blocks traffic; run it after an upgrade to find definitions worth republishing.
+
+> **Upgrading from 0.7.0:** workflows stored under 0.7.0 whose refund transitions declare `amountMinor`, `amount`, `refundAmount` or `refundMinor` keep working, and rides already under way finish on them. A partial refund on such a workflow must send `refundAmountMinor`; a payload with any other number is refused with `422 INVALID_TRANSITION_PAYLOAD` (send no numbers for a full refund). Publishing a new version requires fixing the `payloadSchema`.
+
+#### Built-in effect params
+
+Every param is optional. Anything not listed fails rule 9. `getBuiltInEffectParamKeys(type)` from `@maetek/kinetik-core` returns the same list (`undefined` for the open effect types).
+
+| Effect | Accepted `params` |
+| --- | --- |
+| `CREATE_PAYMENT_HOLD` | `holdBufferPercent` (number, `0`–`500`), `autoProvisionCustomer` (boolean) |
+| `CAPTURE_PAYMENT` | `autoProvisionCustomer` (boolean) |
+| `COLLECT_PAYMENT_SHORTFALL` | `onFailure` (`'fail'` \| `'record_shortfall'`), `onRequiresAction` (`'wait'` \| `'record_shortfall'`), `requiresActionTimeoutSeconds` (number > 0), `autoProvisionCustomer` (boolean) |
+| `RELEASE_PAYMENT_HOLD` | `reason` (string) |
+| `APPLY_CANCELLATION_POLICY` | `mode` (`'cancel'` \| `'no_show'`), `chargeActors` (actor roles), `referenceState` (state id), `freeWindowSeconds`, `feeMinor`, `noShowFeeMinor`, `noShowWaitSeconds` (integers ≥ 0), `onEarlyNoShow` (`'release'` \| `'reject'`), `waitTimeSource` (`'server'` \| `'client_bounded'`), `maxClockDriftSeconds` (integer, `0`–`300`), `reason` (string) |
+| `REFUND_PAYMENT` | `amountMinor` (integer > 0), `reason` (string) |
+| `ASSIGN_OPERATOR` | `operatorId` (string), `allowReassign` (boolean) |
+| `UNASSIGN_OPERATOR` | none |
+| `RECALCULATE_FINAL_QUOTE` | `allowOperatorMetrics` (boolean), `enforceEligibility` (boolean), `metadata` (object) |
+| `RESERVE_INVENTORY` | `ttlSeconds` (integer ≥ 0), `slotStart` (string) |
+| `RELEASE_INVENTORY` | none |
+| `COMMIT_INVENTORY` | none |
+
+`EMIT_DISPATCH_EVENT`, `SEND_NOTIFICATION` and `CUSTOM` are open: their `params` are not checked.
 
 States can declare declarative timeouts via `timeout: { afterSeconds, event, payload? }` (validated against the graph and dispatched as `system:timeout` by `kinetik.sweep()` / `POST /v1/admin/sweep`). Workflows can also declare `initialContextSchema` to validate caller-supplied `initialContext`, and transitions support optional human-readable `label` values.
+
+A timeout fires only when a sweep runs: `kinetik.sweep()`, `POST /v1/admin/sweep`, or the `startSweeper()` timer. Until then the session stays in that state and a late event is still accepted. To refuse late steps no matter when the sweep runs, put a guard on the transition:
+
+```ts
+import type { WorkflowTransition } from '@maetek/kinetik-core';
+
+// The state declares timeout: { afterSeconds: 900, event: 'EXPIRE' }.
+export const arriveInTime: WorkflowTransition = {
+  event: 'ARRIVE',
+  target: 'DriverArrived',
+  allowedActors: ['operator'],
+  // After 15 minutes in the state this is refused with 422 GUARD_FAILED, sweep or no sweep.
+  guard: { all: [{ fact: 'session.elapsedInStateSeconds', operator: 'lt', value: 900 }] },
+};
+```
 
 When transitioning via `transitionSession(workflow, session, request)`:
 - Replayed `idempotencyKey`s return immediately with `replayed: true` and `effectsToExecute: []`.
@@ -380,6 +434,7 @@ export interface KinetikServerConfig {
         exposeHeaders?: readonly string[]; // Default exposes ETag, X-Idempotency-Replayed
       };
   publicEstimates?: boolean | { defaultTenantId?: string }; // Default: true (POST /v1/quotes/estimate)
+  publicCatalog?: boolean | { defaultTenantId?: string }; // Default: false (reduced GET /v1/catalog/products/:slug without credentials)
   now?: () => string;                     // Injectable ISO clock for tests
   generateId?: (prefix: string) => string; // Injectable ID generator
   defaultQuoteTtlSeconds?: number;        // Default: 900 (15 minutes)
@@ -410,7 +465,10 @@ export interface KinetikServerConfig {
   operatorCapacityIncludeStates?: readonly string[]; // Optional allowlist of states counted toward capacity checks
   authorizeSession?: (
     request: SessionAuthorizationRequest,
-  ) => boolean | Promise<boolean>;         // Narrows session access (and live SSE streams) further
+  ) => boolean | Promise<boolean>;         // Narrows session access (and live SSE streams) further; sees `event` + raw `payload` on POST .../events
+  revalidateStreamAuth?: (auth: KinetikAuthContext) => boolean | Promise<boolean>; // false or a throw closes the SSE stream (reason 'revoked'); needs streamAuthRecheckSeconds
+  streamAuthRecheckSeconds?: number;      // Seconds between revalidateStreamAuth calls per open stream (positive; INVALID_CONFIG otherwise). No timer unless both are set
+  healthCheckTimeoutMs?: number;          // Default: 2000 (0 waits indefinitely). Limit for storage.checkHealth() behind GET /v1/health and server.checkHealth()
   transitionLeaseSeconds?: number;        // Default: 120
   inventoryReservationTtlSeconds?: number; // Default: 900
   sseKeepAliveMs?: number;                // Default: 15_000 (0 disables)
@@ -434,6 +492,9 @@ export interface KinetikServerConfig {
 - **Auditors are strictly read-only.** `KinetikAuthRole` extends `WorkflowActorRole` with `'auditor'`. `isAuditReadRole(role)` matches `'admin' | 'system' | 'auditor'` (used for `GET /v1/admin/events/stream` and `GET /v1/quotes/:quoteId`), `/v1/admin/*` read routes allow `'admin'` and `'auditor'`, and `isBackOfficeRole(role)` (`admin` | `system`) never includes `'auditor'`. `createMultiIdpAuth` skips customer lookup and auto-provisioning for `'auditor'` identities even if `customerId` is set. Mutations fail with `403 ADMIN_REQUIRED` (admin routes) or `403 READ_ONLY_ROLE` (other mutation routes), and `GET /v1/checkout/sessions/:sessionId` returns `availableTransitions: []`.
 - **Customers cannot set prices.** They are limited to the product's default ruleset and workflow, and cannot extend the quote TTL. `metrics`, `environment` and `customer` facts come from `resolvePricingContext`. Without a resolver, sending them returns `403 UNTRUSTED_PRICING_INPUT`. Product `inputs` and `metadata` are still customer-controlled, so do not base a discount on them alone. To tag customer-created or quoteless sessions server-side on `POST /v1/checkout/sessions`, configure `resolveSessionMetadata` (back-office caller-supplied `metadata` overrides hook defaults on key conflict).
 - **Payment fields are server-managed.** `RESERVED_CONTEXT_KEYS` from `@maetek/kinetik-core` (such as `finalChargeMinor` and `paymentIntentId`) are rejected in event payloads and `initialContext`.
+- **`authorizeSession` can judge the event.** For `action: 'event'` on `POST /v1/checkout/sessions/:sessionId/events` the request also carries `event` and `payload`. The payload is exactly what the caller sent, not yet validated against the transition's `payloadSchema`, so check types before using it. This lets you refuse, for example, an `ASSIGN_OPERATOR` to an unapproved driver id. A denial answers `404 SESSION_NOT_FOUND`, like every `authorizeSession` denial. `payment/confirm` (also `action: 'event'`) passes neither field. The events route reads the body before it loads the session, so a malformed body on an unknown session answers `400`, not `404`.
+- **Streams end with the credential.** `KinetikAuthContext.expiresAt` is an optional ISO-8601 instant after which the credential is no longer accepted (unparsable values are ignored). `createOidcJwksVerifier` sets it to the token's `exp` plus `clockToleranceSeconds`, the instant at which it starts refusing requests; `createMultiIdpAuth` passes it through; a custom `verifyRequest` may set it. At that instant every SSE stream opened with the credential (the ride stream and the admin and operator tenant streams) sends a final `stream.auth_expired` frame (`data: { reason: 'expired', expiresAt }`) and closes. To also end streams of users who signed out or lost a role, set both `revalidateStreamAuth` and `streamAuthRecheckSeconds`: a `false` result or a throw closes the stream with `data: { reason: 'revoked' }`. The frame has no SSE `id:` line, so it never becomes a `Last-Event-ID`, and it is never published on the event bus. `@maetek/kinetik-client` subscriptions reconnect and call `getAuthToken` again.
+- **The public catalog is opt-in.** With `publicCatalog: true` (or `{ defaultTenantId }`; default off), a `GET /v1/catalog/products/:slug` request without an `Authorization` header gets a reduced product: `id`, `tenantId`, `slug`, `name`, `description`, `archetype`, `baseCurrency`, `inputSchema`, and a trimmed `fulfillmentConfig` (`requiresOriginDestination` and service-tier `code`/`label`/`capacity`; slot duration, booking limits and `timezone`; `requiresShipping`; or `deliveryMethod`). `workflow` and `inventory` are `null`, and ruleset and workflow references, `metadata`, SKUs, slot capacity, cancellation terms and audit fields are left out. The tenant comes from `X-Kinetik-Tenant`, then `?tenantId=`, then `publicCatalog.defaultTenantId`, then `publicEstimates.defaultTenantId`; otherwise the answer is `400 MISSING_TENANT`. A request that carries an `Authorization` header is authenticated as usual: full response, or `401` for a bad or expired credential.
 
 ```ts
 const kinetik = createKinetikServer({
@@ -457,7 +518,7 @@ A checkout finishes on the workflow version it started with (`session.workflowVe
 - **Audit metadata is server-authored.** Ruleset and workflow versions record server-assigned `createdAt` and `createdBy` (and products record `updatedAt`/`updatedBy`). Client-supplied values for those fields are stripped on save, and version comparison ignores audit metadata so identical republishes do not create new versions.
 - **Historical versions remain inspectable** via `GET /v1/admin/rulesets/:ruleSetId/versions[/:version]` and `GET /v1/admin/workflows/:workflowId/versions[/:version]`. To undo a change, publish the old definition again so it becomes the newest version.
 - **A fix does not reach checkouts that have already started.** They follow their pinned `workflowVersion` and `ruleSetVersion` until they end.
-- **Product versions use optimistic concurrency without session pinning.** `Product.version` protects concurrent admin edits, while pricing conditions on `product` fields read the latest product record (and conditions on time use the time of recalculation).
+- **Product versions use optimistic concurrency without session pinning.** `Product.version` protects concurrent admin edits, while pricing conditions on `product` fields read the latest product record. Conditions on time and place do not move: `RECALCULATE_FINAL_QUOTE` reuses the environment stored with the quote (`hourOfDay`, `dayOfWeek`, `demandRatio`, `region`, `geofences`) and only sets `timestamp` to the time of recalculation, so a ride quoted at 16:55 and finished at 17:20 is still priced with `hourOfDay: 16`.
 
 #### Rolling Upgrades & Definition Compatibility
 
@@ -475,7 +536,9 @@ Before running effects, the server claims the session with a compare-and-swap wr
 - **Certain failure** (for example a declined card) with nothing else done: the session returns to its previous state and accepts any event.
 - **Unknown outcome** (timeout, provider error, crash) or a failure after an earlier payment effect succeeded: the session only accepts a retry of the same event, which continues from the unfinished effect. Other events return `409 TRANSITION_PENDING`. After a crash, the retry is possible once `transitionLeaseSeconds` has passed.
 
-To recover stuck transitions and fire due declarative state timeouts (`system:timeout`) across a tenant, run `kinetik.sweep(tenantId)` / `POST /v1/admin/sweep` (or configure periodic `sweeper` with `kinetik.startSweeper()`), or run reconciliation alone via `kinetik.reconcile(tenantId, { dryRun: false })`, `POST /v1/admin/reconciliation/run` (`GET /v1/admin/reconciliation` for a dry-run report), or `kinetik reconcile --url <api> --token <admin>`. Payment webhooks also resume unfinished transitions. Because provider idempotency keys expire (Stripe keeps them for at least 24 hours), the reconciler only auto-resumes pending transitions younger than `maxAutoResumeAgeHours` (default `20` hours) and flags older ones as `requires_manual_reconciliation`. It also reports active payment holds approaching expiry (`holdWarningHours`, default `120` hours) and captured sessions with a positive `paymentShortfallMinor`.
+State timeouts do not fire by themselves: without a sweep, a session stays in its state past `afterSeconds` and still accepts events (see the guard example under [Checkout Workflow State Machines](#c-checkout-workflow-state-machines)). To recover stuck transitions and fire due declarative state timeouts (`system:timeout`) across a tenant, run `kinetik.sweep(tenantId)` / `POST /v1/admin/sweep` (or configure periodic `sweeper` with `kinetik.startSweeper()`), or run reconciliation alone via `kinetik.reconcile(tenantId, { dryRun: false })`, `POST /v1/admin/reconciliation/run` (`GET /v1/admin/reconciliation` for a dry-run report), or `kinetik reconcile --url <api> --token <admin>`. Payment webhooks also resume unfinished transitions. Because provider idempotency keys expire (Stripe keeps them for at least 24 hours), the reconciler only auto-resumes pending transitions younger than `maxAutoResumeAgeHours` (default `20` hours) and flags older ones as `requires_manual_reconciliation`. It also reports active payment holds approaching expiry (`holdWarningHours`, default `120` hours) and captured sessions with a positive `paymentShortfallMinor`.
+
+Back-office tags and position pings do not get in the way of a transition. `PATCH /v1/admin/sessions/:sessionId/metadata` answers `409 SESSION_TRANSITION_IN_PROGRESS` (`details.event`) while the session has an unfinished transition, including one waiting on 3-D Secure; retry the tag once the transition has finished. In the other direction, a transition whose claim loses the compare-and-swap only to a tag or a position ping (the session is otherwise identical and has no pending transition) is evaluated and claimed again, up to twice, before any effect runs. Any other conflict still answers `409 SESSION_CONFLICT`.
 
 Custom effect handlers can run more than once for the same `ctx.idempotencyKey` and should be idempotent. Throw a `KinetikError` when the effect certainly did not happen; any other error counts as an unknown outcome.
 
@@ -598,15 +661,16 @@ Then reserve before paying in the workflow. For most shops this is enough:
 - **Variants** such as sizes need a product and SKU each.
 - **Time-slot resources (`time_slot_resource`)** atomically enforce `capacityPerSlot`, `minBookingSlots`, and `maxBookingSlots` using canonical slot SKUs (`formatSlotSku(productId, slotStart)` = `slot:<productId>:<slotStart>`). Slot stock is lazily initialized on first reservation via `ensureStockOnHand()` (`ON CONFLICT DO NOTHING` in PostgreSQL), so concurrent bookings for the last spot never oversell. Missing `inputs.slotStart` or out-of-range quantities return `422 INVALID_SLOT_BOOKING`.
 
-`GET /v1/catalog/products/:slug` returns `inventory: { inStock }` to customers for tracked physical goods, without the count. For `time_slot_resource` products, passing `?slotStart=<iso>` returns `inventory: { inStock, available, capacity, sku }`.
+`GET /v1/catalog/products/:slug` returns `inventory: { inStock }` to customers for tracked physical goods, without the count. For `time_slot_resource` products, passing `?slotStart=<iso>` returns `inventory: { inStock, available, capacity, sku }`. Callers without credentials under `publicCatalog` always get `inventory: null` (see [Trust Model](#trust-model)).
 
 ### REST & SSE Endpoint Reference
 
-All `/v1/*` routes except `GET /v1/health`, `POST /v1/quotes/estimate` (when `publicEstimates` is enabled, the default), and `POST /v1/webhooks/payments` require authentication. If `X-Kinetik-Tenant` is provided and does not match `auth.tenantId`, the server rejects with `403 TENANT_MISMATCH`.
+All `/v1/*` routes except `GET /v1/health`, `GET /v1/health/live`, `POST /v1/quotes/estimate` (when `publicEstimates` is enabled, the default), `GET /v1/catalog/products/:slug` without an `Authorization` header (when `publicCatalog` is enabled; default off), and `POST /v1/webhooks/payments` require authentication. If `X-Kinetik-Tenant` is provided and does not match `auth.tenantId`, the server rejects with `403 TENANT_MISMATCH`.
 
 | Method | Path | Role | Purpose |
 | --- | --- | --- | --- |
-| `GET` | `/v1/health` | Public | Health check via `server.checkHealth()` / `StorageAdapter.checkHealth?()` returning `{ status: 'ok', timestamp }` or `503 STORAGE_UNHEALTHY` (`details.missingTables` when required tables are missing, or sanitized `'Storage health check failed'` on other storage errors while forwarding the raw error/cause to `onError`) |
+| `GET` | `/v1/health` | Public | Health check via `server.checkHealth()` / `StorageAdapter.checkHealth?()` returning `{ status: 'ok', timestamp }` or `503 STORAGE_UNHEALTHY` (`details.missingTables` / `details.missingColumns` when required tables or columns are missing, a timeout message when storage does not answer within `healthCheckTimeoutMs` (default `2000`, `0` disables), or sanitized `'Storage health check failed'` on other storage errors while forwarding the raw error/cause to `onError`). Use it as the readiness probe |
+| `GET` | `/v1/health/live` | Public | Liveness probe: always `200` `{ status: 'ok', timestamp }` without touching storage. Use it for restart decisions, so a hung database does not restart every instance |
 | `POST` | `/v1/admin/products` | `admin` | Create or update a `Product` (supports `If-Match` / `expectedVersion`, returns `ETag`, stamps `updatedAt`/`updatedBy`) |
 | `GET` | `/v1/admin/products?activeOnly=true` | `admin`/`auditor` | List tenant products |
 | `POST` | `/v1/admin/rulesets` | `admin` | Publish a `RuleSet` (supports `If-Match` / `expectedVersion`, returns `ETag`, stamps `createdAt`/`createdBy`) |
@@ -628,9 +692,9 @@ All `/v1/*` routes except `GET /v1/health`, `POST /v1/quotes/estimate` (when `pu
 | `GET` | `/v1/admin/reports/sessions` | `admin`/`auditor` | Server-side session totals and per-currency monetary aggregates including `tipMinor` (`?groupBy=operatorId\|productId\|status\|state\|day`, `?timeZone=` IANA identifier e.g. `America/Los_Angeles`, plus session & metadata filters; numeric offsets rejected with `400 INVALID_QUERY`) |
 | `GET` | `/v1/operator/reports/sessions` | `operator`/`admin`/`system` | Operator self-report of per-currency session totals & breakdowns scoped to the caller (`?groupBy=`, `?timeZone=` IANA identifier; `403 FORBIDDEN` if an `operator` filters by `customerId` or another `operatorId`) |
 | `POST` | `/v1/admin/sessions/:sessionId/replay` | `admin` | Deterministically replay a session's pinned quote/metered pricing and optionally diff against a candidate ruleset |
-| `PATCH` | `/v1/admin/sessions/:sessionId/metadata` | `admin` | Merge or replace `session.metadata` (`mode: 'merge' \| 'replace'`, `null` deletes in merge mode; CAS-safe without clearing `pendingTransition`/`latestTelemetry`) |
-| `GET` | `/v1/admin/events/stream` | `admin`/`system`/`auditor` | Tenant-wide SSE stream (`?types=...`) with `Last-Event-ID` replay and compact `tenant.snapshot` fallback |
-| `GET` | `/v1/operator/events/stream` | `operator`/`admin`/`system` | Operator-isolated SSE stream (`?types=...`) with `Last-Event-ID` replay, `tenant.snapshot` (with `quoteSummary` hydrated), and `session.unavailable` on claim loss or replacement |
+| `PATCH` | `/v1/admin/sessions/:sessionId/metadata` | `admin` | Merge or replace `session.metadata` (`mode: 'merge' \| 'replace'`, `null` deletes in merge mode; CAS-safe; `409 SESSION_TRANSITION_IN_PROGRESS` with `details.event` while a transition is unfinished; publishes `session.metadata_updated`) |
+| `GET` | `/v1/admin/events/stream` | `admin`/`system`/`auditor` | Tenant-wide SSE stream (`?types=...`) with `Last-Event-ID` replay and compact `tenant.snapshot` fallback (final `stream.auth_expired` frame when the credential expires or is revoked) |
+| `GET` | `/v1/operator/events/stream` | `operator`/`admin`/`system` | Operator-isolated SSE stream (`?types=...`) with `Last-Event-ID` replay, `tenant.snapshot` (with `quoteSummary` hydrated), `session.unavailable` on claim loss or replacement, and a final `stream.auth_expired` frame when the credential expires or is revoked |
 | `GET` | `/v1/customers/me` | Any auth | Get authenticated customer profile (JIT-creates record for `customer` role if missing) |
 | `PATCH` | `/v1/customers/me` | Any auth | Update `profile` and `savedAddresses` (`403 FORBIDDEN_FIELD` for server-managed fields) |
 | `POST` | `/v1/customers/me/payment-customer` | Any auth | Ensure and persist a PSP customer record (`paymentCustomers.<provider>`) for the current customer |
@@ -641,7 +705,7 @@ All `/v1/*` routes except `GET /v1/health`, `POST /v1/quotes/estimate` (when `pu
 | `POST` | `/v1/admin/customers/:customerId/identities` | `admin` | Link an external `(provider, subject)` identity (`409 IDENTITY_CONFLICT` if taken) |
 | `DELETE` | `/v1/admin/customers/:customerId/identities/:provider/:subject` | `admin` | Unlink an external identity from a customer |
 | `POST` | `/v1/admin/customers/:customerId/payment-customer` | `admin` | Ensure and persist a PSP customer record for a specific customer |
-| `GET` | `/v1/catalog/products/:slug` | Any auth | Fetch active product schema + linked workflow (`?slotStart=<iso>` for time-slot availability) |
+| `GET` | `/v1/catalog/products/:slug` | Any auth (public with `publicCatalog`) | Fetch active product schema + linked workflow (`?slotStart=<iso>` for time-slot availability). Without an `Authorization` header under `publicCatalog`: reduced product, `workflow: null`, `inventory: null`, tenant from `X-Kinetik-Tenant` / `?tenantId=` / configured default (`400 MISSING_TENANT` otherwise) |
 | `POST` | `/v1/quotes/estimate` | Public (opt-out) | Stateless anonymous pricing estimate without persisting a quote (`X-Kinetik-Tenant` or `body.tenantId`) |
 | `POST` | `/v1/quotes` | Any auth | Evaluate pricing & persist expiring quote (`422 QUOTE_INELIGIBLE` if rejected) |
 | `GET` | `/v1/quotes/:quoteId` | Any auth | Retrieve a stored quote (owning customer, authorized session operator, or `admin`/`system`/`auditor`) |
@@ -651,24 +715,24 @@ All `/v1/*` routes except `GET /v1/health`, `POST /v1/quotes/estimate` (when `pu
 | `GET` | `/v1/checkout/sessions/:sessionId/audit` | Any auth | Export canonical quote-vs-charge audit record with SHA-256 digest and optional HMAC-SHA256 signature |
 | `POST` | `/v1/checkout/sessions/:sessionId/payment/confirm` | Any auth | Finish a payment after the customer authenticated it |
 | `POST` | `/v1/webhooks/payments` | Provider signature | Payment provider webhooks |
-| `POST` | `/v1/checkout/sessions/:sessionId/events` | Any auth | Dispatch transition event (supports `Idempotency-Key` with `X-Idempotency-Replayed: true`, optional `clientTimestamp` with future-skew policy) |
+| `POST` | `/v1/checkout/sessions/:sessionId/events` | Any auth | Dispatch transition event (supports `Idempotency-Key` with `X-Idempotency-Replayed: true`, optional `clientTimestamp` with future-skew policy; `authorizeSession` receives `event` and the raw `payload`; the body is parsed before the session is loaded) |
 | `POST` | `/v1/checkout/sessions/:sessionId/telemetry` | `operator`/`system`/`admin` | Publish live GPS telemetry (`coordinates`, `heading?`, `speedKmh?`, `etaSeconds?`, optional `clientTimestamp`; isolated via `saveSessionTelemetry?` without bumping `revision`, guarded by `requireAssignedOperator`) |
-| `GET` | `/v1/checkout/sessions/:sessionId/stream` | Any auth | SSE stream pushing `session.snapshot` (with `quoteSummary` hydrated), `session.transitioned`, `session.telemetry`, `dispatch.requested`, `payment.updated`, `notification.sent` (closes on live access revocation) |
+| `GET` | `/v1/checkout/sessions/:sessionId/stream` | Any auth | SSE stream pushing `session.snapshot` (with `quoteSummary` hydrated), `session.transitioned`, `session.metadata_updated`, `session.telemetry`, `dispatch.requested`, `payment.updated`, `notification.sent` (closes on live access revocation, and with a final `stream.auth_expired` frame when the credential expires or is revoked) |
 
 ### Response Envelopes & Error Mapping
 
 - **Success:** `{ ok: true, data: T }`
 - **Error:** `{ ok: false, error: { code, message, details?, issues? } }`
-  - `400` invalid JSON / missing required field / `INVALID_QUERY` / `INVALID_CURSOR` / `INVALID_HEADER`
+  - `400` invalid JSON / missing required field / `INVALID_QUERY` / `INVALID_CURSOR` / `INVALID_HEADER` / `MISSING_TENANT`
   - `401` `UNAUTHORIZED`
   - `402` `PAYMENT_FAILED` / `PAYMENT_ACTION_REQUIRED` / `PAYMENT_INCREMENT_UNAVAILABLE` / `PAYMENT_INCREMENT_DECLINED`
   - `403` `ADMIN_REQUIRED` / `OPERATOR_REQUIRED` / `READ_ONLY_ROLE` / `FORBIDDEN` / `TENANT_MISMATCH` / `UNAUTHORIZED_ACTOR` / `UNTRUSTED_PRICING_INPUT` / `RULESET_NOT_ALLOWED` / `WORKFLOW_NOT_ALLOWED` / `CUSTOMER_SUSPENDED` / `FORBIDDEN_FIELD`
   - `404` `NOT_FOUND` / `PRODUCT_NOT_FOUND` / `QUOTE_NOT_FOUND` / `SESSION_NOT_FOUND` / `STOCK_NOT_FOUND` / `CUSTOMER_NOT_FOUND`
-  - `409` `DUPLICATE_SLUG` / `VERSION_CONFLICT` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE` / `TRANSITION_IN_PROGRESS` / `TRANSITION_PENDING` / `SESSION_CONFLICT` / `REQUEST_IN_PROGRESS` / `OUT_OF_STOCK` / `INSUFFICIENT_STOCK` / `IDENTITY_CONFLICT` / `OPERATOR_ALREADY_ASSIGNED` / `OPERATOR_AT_CAPACITY`
-  - `422` `VALIDATION_ERROR` / `QUOTE_INELIGIBLE` / `QUOTE_EXPIRED` / `GUARD_FAILED` / `INVALID_TRANSITION_PAYLOAD` (including ambiguous `REFUND_PAYMENT` payload amount keys without `refundAmountMinor`) / `INVALID_INITIAL_CONTEXT` / `RESERVED_CONTEXT_KEY` / `IDEMPOTENCY_KEY_REUSED` / `MISSING_PAYMENT_AMOUNT` / `INVALID_QUOTE_TOTAL` / `INVALID_SLOT_BOOKING` / `NO_SHOW_WAIT_NOT_ELAPSED`
+  - `409` `DUPLICATE_SLUG` / `VERSION_CONFLICT` / `ILLEGAL_TRANSITION` / `TRANSITION_FROM_TERMINAL_STATE` / `TRANSITION_IN_PROGRESS` / `TRANSITION_PENDING` / `SESSION_CONFLICT` / `SESSION_TRANSITION_IN_PROGRESS` (metadata `PATCH` during an unfinished transition) / `REQUEST_IN_PROGRESS` / `OUT_OF_STOCK` / `INSUFFICIENT_STOCK` / `IDENTITY_CONFLICT` / `OPERATOR_ALREADY_ASSIGNED` / `OPERATOR_AT_CAPACITY`
+  - `422` `VALIDATION_ERROR` / `QUOTE_INELIGIBLE` / `QUOTE_EXPIRED` / `GUARD_FAILED` / `INVALID_TRANSITION_PAYLOAD` (including a back-office `REFUND_PAYMENT` payload that carries a number but no `refundAmountMinor`) / `INVALID_INITIAL_CONTEXT` / `RESERVED_CONTEXT_KEY` / `IDEMPOTENCY_KEY_REUSED` / `MISSING_PAYMENT_AMOUNT` / `INVALID_QUOTE_TOTAL` / `INVALID_SLOT_BOOKING` / `NO_SHOW_WAIT_NOT_ELAPSED`
   - `500` `INTERNAL_ERROR` (sanitized message; raw error forwarded to `onError`) / `MISSING_CUSTOM_EFFECT_HANDLER` / `INVALID_CONFIG`
   - `502` `PAYMENT_CONFIGURATION_ERROR`
-  - `503` `PAYMENT_INDETERMINATE` (retry the same event) / `STORAGE_UNHEALTHY` (returned by `GET /v1/health` with `details.missingTables` when required tables are missing, or sanitized `'Storage health check failed'` on other storage errors while forwarding the raw error/cause to `onError`)
+  - `503` `PAYMENT_INDETERMINATE` (retry the same event) / `STORAGE_UNHEALTHY` (returned by `GET /v1/health` with `details.missingTables` / `details.missingColumns` when required tables or columns are missing, with a timeout message after `healthCheckTimeoutMs`, or sanitized `'Storage health check failed'` on other storage errors while forwarding the raw error/cause to `onError`)
 
 ### Built-in & Custom Effect Execution
 
@@ -676,10 +740,10 @@ The server automatically runs emitted workflow effects sequentially and buffers 
 - `ASSIGN_OPERATOR` — sets `session.operatorId` atomically via CAS (and enforces `maxActiveSessionsPerOperator` with optional `operatorCapacityExcludeStates`/`operatorCapacityIncludeStates` filters via `CompareAndSaveSessionOptions.operatorClaim`, failing with `409 OPERATOR_AT_CAPACITY`). Supports both self-claim (`allowedActors` including `'operator'`) and central dispatch (`['system', 'admin']`).
 - `UNASSIGN_OPERATOR` — atomically clears `session.operatorId` and `context.operatorId` via CAS (recording `previousOperatorId` in the executed effect details) so back-office workflows can release or reassign an active session.
 - `CREATE_PAYMENT_HOLD`, `CAPTURE_PAYMENT` (adjusted capture from hold OR immediate charge), `RELEASE_PAYMENT_HOLD`
-- `APPLY_CANCELLATION_POLICY` — enforces `product.fulfillmentConfig.cancellationPolicy` (`mode: 'cancel' | 'no_show'`, `noShowFeeMinor`, `noShowWaitSeconds`, `onEarlyNoShow?: 'release' | 'reject'`, `waitTimeSource?: 'server' | 'client_bounded'` defaulting to `'server'`, `maxClockDriftSeconds?: number` defaulting to `60`, `chargeActors`, `referenceState`). Rejects early no-show attempts with `422 NO_SHOW_WAIT_NOT_ELAPSED` when `onEarlyNoShow: 'reject'` fires before `noShowWaitSeconds`; otherwise writes the server-reserved `cancellationFeeMinor` and syncs `paymentIntents` (see [Recipe: Cancellation Fees](#recipe-cancellation-fees)).
+- `APPLY_CANCELLATION_POLICY` — enforces `product.fulfillmentConfig.cancellationPolicy` (`mode: 'cancel' | 'no_show'`, `noShowFeeMinor`, `noShowWaitSeconds`, `onEarlyNoShow?: 'release' | 'reject'`, `waitTimeSource?: 'server' | 'client_bounded'` defaulting to `'server'`, `maxClockDriftSeconds?: number` defaulting to `60`, `chargeActors`, `referenceState`). Rejects early no-show attempts with `422 NO_SHOW_WAIT_NOT_ELAPSED` when `onEarlyNoShow: 'reject'` fires before `noShowWaitSeconds`; otherwise writes the server-reserved `cancellationFeeMinor` and `cancellationFeeBasis` (`'client_bounded'` when a charged fee rested on phone timestamps, else `'server'`) and syncs `paymentIntents` (see [Recipe: Cancellation Fees](#recipe-cancellation-fees)).
 - `COLLECT_PAYMENT_SHORTFALL` — charges any positive `paymentShortfallMinor` using a second `PaymentIntent` recorded in the multi-intent `context.paymentIntents` ledger. Supports 3-D Secure resumption and `params.onFailure?: 'fail' | 'record_shortfall'` (default `'fail'`). When `onRequiresAction: 'wait'` and `onFailure: 'record_shortfall'`, `requiresActionTimeoutSeconds` defaults to `900` seconds and timed-out challenges resolve safely under CAS lease.
-- `REFUND_PAYMENT` — refunds across the `context.paymentIntents` ledger in LIFO order with per-intent CAS progress checkpoints (`__kinetikRefundProgress`). Partial refunds use `refundAmountMinor` in back-office event payloads (or `effect.params.amountMinor`); passing ambiguous payload keys (`amountMinor`, `amount`, `refundAmount`, `refundMinor`) without `refundAmountMinor` fails graph validation (`REFUND_PAYLOAD_AMOUNT_KEY`) and rejects at runtime with `422 INVALID_TRANSITION_PAYLOAD`.
-- `RECALCULATE_FINAL_QUOTE` — preserves `context.finalMetrics`, optionally merges operator metrics (`allowOperatorMetrics`) and server-computed `resolveFinalMetrics`, re-evaluates pricing with the quoted ruleset version (skipping eligibility by default; pass `params: { enforceEligibility: true }` to enforce), and adds `tipMinor`.
+- `REFUND_PAYMENT` — refunds across the `context.paymentIntents` ledger in LIFO order with per-intent CAS progress checkpoints (`__kinetikRefundProgress`). Partial refunds use `refundAmountMinor` in back-office event payloads (or `effect.params.amountMinor`). A refund transition may only take a number in its payload if its `payloadSchema` declares `refundAmountMinor`; otherwise publishing and `kinetik validate` fail with `REFUND_PAYLOAD_AMOUNT_KEY`. At runtime an `admin`/`system` payload that carries any numeric value but no `refundAmountMinor` is refused with `422 INVALID_TRANSITION_PAYLOAD` instead of refunding the whole charge; send no numbers for a full refund.
+- `RECALCULATE_FINAL_QUOTE` — preserves `context.finalMetrics`, optionally merges operator metrics (`allowOperatorMetrics`) and server-computed `resolveFinalMetrics`, re-evaluates pricing with the quoted ruleset version and the quoted environment (skipping eligibility by default; pass `params: { enforceEligibility: true }` to enforce), and adds `tipMinor`. Metered usage is read from three payload keys only: `actualDistanceMiles` (sets `metrics.distanceMiles`), `actualDurationMinutes` (sets `metrics.durationMinutes`) and `actualMetrics` (an object merged into `metrics`). Any other name, such as `distanceMiles`, is ignored and the estimate is charged. The effect result reports `operatorMetricsApplied` and `operatorMetricsKeys`, and `kinetik validate` warns with `OPERATOR_METRICS_PAYLOAD_KEYS` (failing `--strict`) when a transition with `allowOperatorMetrics: true` declares a `payloadSchema` with none of the three.
 - `EMIT_DISPATCH_EVENT`, `SEND_NOTIFICATION`
 - `RESERVE_INVENTORY`, `COMMIT_INVENTORY`, `RELEASE_INVENTORY` (see [Inventory](#inventory))
 - `CUSTOM`: invokes `customEffectHandlers[effect.params.name]` (missing handlers fail with HTTP `500 MISSING_CUSTOM_EFFECT_HANDLER` and roll back non-committed state):
@@ -727,7 +791,7 @@ const insideFenceExpr = stContainsPointSql(pickup, polygon);
 const nearbyExpr = stWithinRadiusKmSql(driverPoint, pickup, 2.5);
 ```
 
-All tables (`kinetik_products`, `kinetik_rulesets`, `kinetik_ruleset_versions`, `kinetik_workflows`, `kinetik_workflow_versions`, `kinetik_quotes`, `kinetik_sessions`, `kinetik_session_telemetry`, `kinetik_customers`, `kinetik_customer_identities`, `kinetik_idempotency_keys`, `kinetik_stock`, `kinetik_reservations`, `kinetik_geofences`) use composite `(tenant_id, ...)` primary keys and map unique violation `23505` on `(tenant_id, slug)` to `DUPLICATE_SLUG`. `bootstrapKinetikSchema` also maintains `kinetik_sessions.state_timeout_at`, `kinetik_sessions.created_at` (backfilled from `payload->>'createdAt'` / `updated_at`), composite indexes `kinetik_sessions_timeout_idx`, `kinetik_sessions_tenant_updated_id_idx`, `kinetik_sessions_tenant_created_id_idx`, `kinetik_customers_tenant_updated_id_idx`, partial operator indexes `kinetik_sessions_active_operator_idx` / `kinetik_sessions_active_claiming_operator_idx` (enforcing `operatorClaim` under `pg_advisory_xact_lock`), and the additive `kinetik_session_telemetry` table (where `saveSessionTelemetry` acquires a `FOR SHARE` lock on `kinetik_sessions` to enforce `requireAssignedOperator`, `clearSessionTelemetry` removes stale snapshots on operator unassignment/change, and live GPS pings persist out-of-band without bumping `session.revision`). `PostgresStorageAdapter.publishDefinitions()` commits multi-artifact publishes in a single database transaction, and `PostgresStorageAdapter.checkHealth()` verifies all 14 tables via search_path-aware `to_regclass`. (`version` and `operatorId` live inside `definition` / `payload` JSONB.)
+All tables (`kinetik_products`, `kinetik_rulesets`, `kinetik_ruleset_versions`, `kinetik_workflows`, `kinetik_workflow_versions`, `kinetik_quotes`, `kinetik_sessions`, `kinetik_session_telemetry`, `kinetik_customers`, `kinetik_customer_identities`, `kinetik_idempotency_keys`, `kinetik_stock`, `kinetik_reservations`, `kinetik_geofences`) use composite `(tenant_id, ...)` primary keys and map unique violation `23505` on `(tenant_id, slug)` to `DUPLICATE_SLUG`. `bootstrapKinetikSchema` also maintains `kinetik_sessions.state_timeout_at`, `kinetik_sessions.created_at` (backfilled from `payload->>'createdAt'` / `updated_at`), composite indexes `kinetik_sessions_timeout_idx`, `kinetik_sessions_tenant_updated_id_idx`, `kinetik_sessions_tenant_created_id_idx`, `kinetik_customers_tenant_updated_id_idx`, partial operator indexes `kinetik_sessions_active_operator_idx` / `kinetik_sessions_active_claiming_operator_idx` (enforcing `operatorClaim` under `pg_advisory_xact_lock`), and the additive `kinetik_session_telemetry` table (where `saveSessionTelemetry` acquires a `FOR SHARE` lock on `kinetik_sessions` to enforce `requireAssignedOperator`, `clearSessionTelemetry` removes stale snapshots on operator unassignment/change, and live GPS pings persist out-of-band without bumping `session.revision`). `PostgresStorageAdapter.publishDefinitions()` commits multi-artifact publishes in a single database transaction, and `PostgresStorageAdapter.checkHealth()` verifies all 14 tables via search_path-aware `to_regclass` and every column of the Drizzle schema on the tables that exist, reporting gaps as `StorageHealthResult.missingTables` and `missingColumns` (`"table.column"`, for example after an upgrade without `bootstrapKinetikSchema`). (`version` and `operatorId` live inside `definition` / `payload` JSONB.)
 
 ### Stripe PaymentIntents (`@maetek/kinetik-payment-stripe`)
 
@@ -761,6 +825,8 @@ All three adapter contracts are exported as pure TypeScript interfaces from `@ma
 - `EventBusAdapter`: `publish(event)`, `subscribe(tenantId, sessionId, handler): () => void`, optional `subscribeTenant(tenantId, handler): () => void` for admin/operator SSE streams, and optional `listTenantEventsAfter?(tenantId, lastEventId, options?)` returning `{ events, truncated }` for `Last-Event-ID` replay (`MemoryEventBusAdapter` accepts `{ maxRetainedEvents }`, default `2000`; swap for `@maetek/kinetik-eventbus-redis` when scaling horizontally).
 
 ### D. `@maetek/kinetik-eventbus-redis` (Horizontal SSE Scaling)
+
+Each server instance holds one event-bus subscription per tenant stream and one per watched ride, however many clients are connected: all viewers of a ride on an instance share that subscription and a single session read per event, and each viewer still gets its own access check.
 
 Works with any `ioredis`-compatible client out of the box (zero driver lock-in, zero `process.env` reads), or wrap a `node-redis` v4/v5 subscriber with `createNodeRedisSubscriberAdapter`:
 
@@ -815,7 +881,11 @@ await subscription.done;
 
 `createSession()` and `dispatchEvent()` automatically attach a UUID `Idempotency-Key` header if you do not supply one explicitly.
 
-Use `client.listSessions({ state, states, status, productId, paymentStatus, hasPendingTransition, createdAfter, createdBefore, updatedAfter, updatedBefore, metadata, excludeMetadata, sortBy, limit, cursor })` for operator dispatch queues or customer trip history, `client.admin.getSessionReport({ groupBy, timeZone, ...filters })` and `client.getOperatorSessionReport({ groupBy, timeZone, ...filters })` for server-side per-currency totals (including `tipMinor` and IANA `timeZone` day bucketing), `client.createSession({ ..., metadata })` and `client.admin.updateSessionMetadata(sessionId, { metadata, mode })` for back-office tags, `client.admin.publishDefinitions({ products, ruleSet, workflow })` for atomic multi-artifact publishing, `client.getQuote(quoteId)` to hydrate quotes, `client.estimateQuote(...)` (or `useQuote(..., { estimateOnly: true })`) for anonymous price previews, `client.admin.sweep()` to run tenant sweeps, `client.subscribeTenantEvents({ onEvent, types })` for admin live monitoring and `client.subscribeOperatorEvents({ onEvent, types })` for operator-isolated live streams (both with `Last-Event-ID` replay and `idleTimeoutMs`, default `45_000`ms, resetting on `: keep-alive` comments; SSE subscriptions stop retrying automatically on terminal `403`/`404` authorization failures), and `createOfflineCommandQueue` / `createTauriOfflineQueueBridge` / `isTauriRuntime` / `flushOfflineQueue` / `classifyOfflineSyncError` for offline-resilient operator sync (`flushOfflineQueue` returns `flushedCommands` in FIFO order, forwards `clientTimestamp` from `command.createdAt`, treats non-Kinetik proxy errors `INVALID_RESPONSE`/`REQUEST_FAILED` as transient, handles `422 NO_SHOW_WAIT_NOT_ELAPSED` without cascade-dropping later queued transitions — dropping only the rejected step if later transitions exist for the session, otherwise keeping it for retry — and scopes permanent session drops to `kind === 'transition'`). In React apps, use `useCheckoutSessions({ state, states, status, productId, hasPendingTransition, paymentStatus, createdAfter, createdBefore, updatedAfter, updatedBefore, metadata, excludeMetadata, sortBy, limit, cursor, pollIntervalMs })` — forwarding canonicalized `metadata`/`excludeMetadata` filters and returning `{ sessions, nextCursor, hasMore, isLoading, isLoadingMore, error, refresh, loadMore }` — `useOperatorEvents` / `useTenantEvents` for live SSE event streams, `useQuote` (which clears stale quotes synchronously when inputs change), and `useCheckoutSession` (which hydrates `quoteSummary` including `quoteSummary.metrics` from `session.snapshot`, exposes `reconnect()`, automatically reopens closed streams after successful `refetch()`, reloads on reconnect snapshot drift, and clears stream errors without wiping action errors).
+When the credential a stream was opened with expires or is revoked, the server sends a final `stream.auth_expired` event (`data.reason: 'expired' | 'revoked'`) and closes the stream. The subscription delivers it to `onEvent`, then reconnects like after any dropped connection: it calls `getAuthToken` again and resumes from the last real event id. Return a fresh token from `getAuthToken` rather than a cached one.
+
+A back-office tag (`PATCH /v1/admin/sessions/:sessionId/metadata`) publishes `session.metadata_updated` with `data: { metadata, changedKeys, mode, actorId, actorRole }` on the admin stream, the ride stream, and the operator stream for rides the operator may access. It is not written to the session history or the audit record; persist it from the admin stream if you need a durable trail. `useCheckoutSession` reloads the session on it. `useCheckoutSessions` lists do not refresh by themselves: call `refresh()` from a `useTenantEvents` / `useOperatorEvents` `onEvent` callback (or use `pollIntervalMs`).
+
+Use `client.listSessions({ state, states, status, productId, paymentStatus, hasPendingTransition, createdAfter, createdBefore, updatedAfter, updatedBefore, metadata, excludeMetadata, sortBy, limit, cursor })` for operator dispatch queues or customer trip history, `client.admin.getSessionReport({ groupBy, timeZone, ...filters })` and `client.getOperatorSessionReport({ groupBy, timeZone, ...filters })` for server-side per-currency totals (including `tipMinor` and IANA `timeZone` day bucketing), `client.createSession({ ..., metadata })` and `client.admin.updateSessionMetadata(sessionId, { metadata, mode })` for back-office tags, `client.admin.publishDefinitions({ products, ruleSet, workflow })` for atomic multi-artifact publishing, `client.getQuote(quoteId)` to hydrate quotes, `client.estimateQuote(...)` (or `useQuote(..., { estimateOnly: true })`) for anonymous price previews, `client.admin.sweep()` to run tenant sweeps, `client.subscribeTenantEvents({ onEvent, types })` for admin live monitoring and `client.subscribeOperatorEvents({ onEvent, types })` for operator-isolated live streams (both with `Last-Event-ID` replay and `idleTimeoutMs`, default `45_000`ms, resetting on `: keep-alive` comments; SSE subscriptions stop retrying automatically on terminal `403`/`404` authorization failures), and `createOfflineCommandQueue` / `createTauriOfflineQueueBridge` / `isTauriRuntime` / `flushOfflineQueue` / `classifyOfflineSyncError` for offline-resilient operator sync (`flushOfflineQueue` returns `flushedCommands` in FIFO order, forwards `clientTimestamp` from `command.createdAt`, treats non-Kinetik proxy errors `INVALID_RESPONSE`/`REQUEST_FAILED` as transient, never retries a transition refused with `422 NO_SHOW_WAIT_NOT_ELAPSED` — it removes that one step, reports it in `dropped`, and keeps sending the session's later transitions and telemetry — and scopes permanent session drops to `kind === 'transition'`). In React apps, use `useCheckoutSessions({ state, states, status, productId, hasPendingTransition, paymentStatus, createdAfter, createdBefore, updatedAfter, updatedBefore, metadata, excludeMetadata, sortBy, limit, cursor, pollIntervalMs })` — forwarding canonicalized `metadata`/`excludeMetadata` filters and returning `{ sessions, nextCursor, hasMore, isLoading, isLoadingMore, error, refresh, loadMore }`; `refresh()` and `pollIntervalMs` re-read every page loaded with `loadMore()` (in requests of up to 100 rows), and changing a filter, `limit`, `sortBy` or `cursor` resets to page one — `useOperatorEvents` / `useTenantEvents` for live SSE event streams, `useQuote` (which clears stale quotes synchronously when inputs change), and `useCheckoutSession` (which hydrates `quoteSummary` including `quoteSummary.metrics` from `session.snapshot`, exposes `reconnect()`, automatically reopens closed streams after successful `refetch()`, reloads on reconnect snapshot drift, and clears stream errors without wiping action errors).
 
 For customer profiles, PSP customer provisioning, and saved addresses, use `client.getMe()` / `client.updateMe({ profile, savedAddresses })` / `client.ensurePaymentCustomer()`, admin search & identity linking via `client.admin.listCustomers({ query, cursor })` and `client.admin.linkCustomerIdentity(customerId, { provider, subject })`, and `useCustomer()` from `@maetek/kinetik-react`.
 
@@ -888,14 +958,14 @@ export function BookingFlow({ sessionId }: { sessionId?: string }) {
 
 - Import the optional base stylesheet (`import '@maetek/kinetik-ui/styles.css'`) alongside `@maetek/kinetik-tokens/tokens.css` for ready-made `--kinetik-*` styling (`"sideEffects": ["*.css"]` preserves CSS imports during tree-shaking).
 - `<KinetikTargetProvider brand={{ primary, foreground }}>` overrides `--kinetik-color-brand-primary` and `--kinetik-color-brand-foreground` (automatically selecting a contrasting foreground when omitted), while `@maetek/kinetik-tokens` scopes target presets with `:not([data-kinetik-component])` so nested primitives inherit brand overrides.
-- `<DynamicProductConfigurator />` supports controlled `values` (with synchronous update batching), `customFieldComponents` (matched by field key, `x-kinetik-widget`, or `format`), and leaves unpicked `coordinates`/`map_pin` fields `undefined` so required validation works accurately.
+- `<DynamicProductConfigurator />` supports controlled `values` (with synchronous update batching), `customFieldComponents` (matched by field key, `x-kinetik-widget`, or `format`), leaves unpicked `coordinates`/`map_pin` fields `undefined` so required validation works accurately, and accepts `hideSubmit` and `formId` so you can drop the built-in submit button and submit from your own `<button type="submit" form={formId}>`.
 - `<CheckoutOrchestrator />` passes `pendingPayment` to custom step components, disables payment submission while verification is pending or no payment method is available (apps must supply `defaultPaymentMethodId`, `renderPaymentMethod`, or `showPaymentMethodInput`; there is no `'pm_default_card'` fallback, and missing methods render `labels.missingPaymentMethod`), displays `labels.totalPrefix ?? 'Total'` until payment is captured (switching to `labels.totalChargedPrefix ?? 'Total charged'` once captured), humanizes screaming-snake event names (`transition.label ?? labels.transitions[event] ?? humanizeEvent(event)`), and exposes `defaultPaymentMethodId`, `showPaymentMethodInput` (default `false`), `showRawTelemetry`, `renderPaymentMethod`, `labels.paymentMethodSummary`, `labels.missingPaymentMethod`, `labels.totalPrefix`, `labels.totalChargedPrefix`, and `labels.stateNames`.
 - `<QuoteReceiptCard />` renders subtotal (`data-kinetik-summary="subtotal"`) before `fees_and_taxes` (`data-kinetik-line-items="fees_and_taxes"`) and final total, hides internal rejection codes by default (`showRejectionCodes = false`, preserving `data-kinetik-rejection`), and accepts `emptyMessage` / `loadingMessage`.
 - `<Kinetik.Page />` accepts `hideSidebarLabel` / `showSidebarLabel` and styles its toggle button with shared secondary button token styling (`KINETIK_SECONDARY_BUTTON_STYLE` + `--kinetik-color-brand-primary` accent border).
-- `<Kinetik.StatusBanner />` accepts `queuedLabel` (default `'queued'`) with a `whiteSpace: 'nowrap'` count badge.
+- `<Kinetik.StatusBanner />` accepts `queuedLabel` (default `'queued'`) with a `whiteSpace: 'nowrap'` count badge, and styles its action button with the shared secondary button style (`KINETIK_SECONDARY_BUTTON_STYLE`).
 - `<Kinetik.Action />` uses `--kinetik-color-brand-foreground` (WCAG AA `>= 4.5:1` across all targets and themes, with a `:root` default), accepts `type="submit"`, and supports optional `onClick`.
 - `<Kinetik.Sheet />` uses native `<dialog>.showModal()` (with backdrop click, `Escape`, and customizable `closeLabel`, default `'Close'`) on `mobile` (safe-area bottom drawer overriding browser `dialog:modal` `top`/`maxWidth` with `top: 'auto'`, `maxWidth: '100%'`, safe-area `maxHeight`, and `overflowY: 'auto'`) and `web` (centered modal, `aria-modal="true"`), and renders a non-modal `<aside role="region">` on `desktop`.
-- `<Kinetik.DataGrid />` moves real DOM focus with `ArrowDown`/`ArrowUp`, ignores `Enter`/`Space`/clicks originating inside inner interactive controls (`button`, `a`, `input`, `select`, `textarea`), applies secondary button token styling to action controls, and inherits header typography on sortable column header buttons.
+- `<Kinetik.DataGrid />` moves real DOM focus with `ArrowDown`/`ArrowUp`, ignores `Enter`/`Space`/clicks originating inside inner interactive controls (`button`, `a`, `input`, `select`, `textarea`), applies secondary button token styling to action controls, inherits header typography on sortable column header buttons, and takes a controlled `selectedRowKey` (update it from `onRowSelect`): the matching row is highlighted and exposed with `aria-current="true"` and `data-kinetik-selected="true"`.
 
 #### Target-Adaptive Primitives & Layout Archetypes (`@maetek/kinetik-ui`)
 
@@ -956,7 +1026,7 @@ All three reference Tauri v2 apps follow unified desktop + mobile conventions:
 
   Because `kinetik://offline-queue-recovered` emits during Tauri plugin `setup()` before WebView JS listeners exist (Rust-side listeners registered before plugin init can still observe the event), frontend apps **MUST** call `bridge.getQueueStatus()` (or `invoke('plugin:kinetik|get_queue_status')`) on mount and inspect `status.recoveryNotice`.
 
-  Use `createOfflineCommandQueue`, `createTauriOfflineQueueBridge(invoke)`, `isTauriRuntime()`, and `flushOfflineQueue(queue, client)` from `@maetek/kinetik-client` (delegated by `apps/operator-app/src/offline/queue.ts`) to replay queued transitions and telemetry strictly in FIFO order when connectivity returns — returning `flushedCommands` (cloned in FIFO order) alongside `flushed`, forwarding `clientTimestamp` from `command.createdAt`, treating non-Kinetik proxy errors as transient, and dropping only the offending session's remaining commands on permanent `transition` rejections without blocking other sessions.
+  Use `createOfflineCommandQueue`, `createTauriOfflineQueueBridge(invoke)`, `isTauriRuntime()`, and `flushOfflineQueue(queue, client)` from `@maetek/kinetik-client` (delegated by `apps/operator-app/src/offline/queue.ts`) to replay queued transitions and telemetry strictly in FIFO order when connectivity returns — returning `flushedCommands` (cloned in FIFO order) alongside `flushed`, forwarding `clientTimestamp` from `command.createdAt`, treating non-Kinetik proxy errors as transient, and dropping only the offending session's remaining commands on permanent `transition` rejections without blocking other sessions. A transition refused with `422 NO_SHOW_WAIT_NOT_ELAPSED` is the exception: `flushOfflineQueue` never retries it. It removes that one step from the queue, reports it in `dropped`, and keeps sending the later transitions and telemetry of the same session. Your app must tell the driver the no-show was refused, and queue a new one only if they tap No-show again.
 
 ---
 
@@ -966,7 +1036,7 @@ Task-focused guides built with `@maetek/kinetik-*` packages. Every snippet uses 
 
 ### Recipe: Surge Pricing
 
-Apply a peak-hour multiplier during rush hours and inspect `quote.trace` to explain why the final price changed.
+Apply a peak-hour multiplier during rush hours (7–9 am and 5–7 pm) and inspect `quote.trace` to explain why the final price changed.
 
 ```ts
 import { evaluatePricing, type RuleSet } from '@maetek/kinetik-core';
@@ -1005,8 +1075,10 @@ const ruleSet: RuleSet = {
       enabled: true,
       conditions: {
         any: [
-          { fact: 'env.hourOfDay', operator: 'between', value: [7, 9] },
-          { fact: 'env.hourOfDay', operator: 'between', value: [17, 19] },
+          // `between` includes both ends and hourOfDay is a whole hour:
+          // [7, 8] covers 7:00–8:59 and [17, 18] covers 17:00–18:59.
+          { fact: 'env.hourOfDay', operator: 'between', value: [7, 8] },
+          { fact: 'env.hourOfDay', operator: 'between', value: [17, 18] },
         ],
       },
       actions: [
@@ -1124,7 +1196,9 @@ const cancellationTransitions: WorkflowTransition[] = [
 
 - `mode: 'cancel'` (default) releases the hold when `elapsedSeconds <= freeWindowSeconds` or when triggered by an actor not in `chargeActors` (default `['customer']`). It anchors elapsed time at the most recent `CREATE_PAYMENT_HOLD` transition (or `params.referenceState` when specified).
 - `mode: 'no_show'` charges `noShowFeeMinor ?? feeMinor` even when triggered by an `operator` or `admin`, anchored at entry into the state where `NO_SHOW` was dispatched (or `params.referenceState`). When `noShowWaitSeconds` is set and has not elapsed yet, `onEarlyNoShow: 'release'` (default) releases the hold with `cancellationFeeMinor: 0`, whereas `onEarlyNoShow: 'reject'` aborts with HTTP `422 NO_SHOW_WAIT_NOT_ELAPSED` without releasing the hold.
-- For offline-queued `NO_SHOW` transitions, `APPLY_CANCELLATION_POLICY` defaults to `waitTimeSource: 'server'` and supports opt-in `waitTimeSource: 'client_bounded'` with `maxClockDriftSeconds` (default `60`, max `300`) when bounded offline `clientTimestamp` values prove the operator waited after entering the reference state; paired with `flushOfflineQueue`, `422 NO_SHOW_WAIT_NOT_ELAPSED` never cascade-drops later queued transitions for the session (it drops only the rejected step when later transitions exist for the session, or keeps it for retry otherwise).
+- For offline-queued `NO_SHOW` transitions, `APPLY_CANCELLATION_POLICY` defaults to `waitTimeSource: 'server'` and supports opt-in `waitTimeSource: 'client_bounded'` with `maxClockDriftSeconds` (default `60`, max `300`) when bounded offline `clientTimestamp` values show the operator waited after entering the reference state. `flushOfflineQueue` never retries a `NO_SHOW` refused with `422 NO_SHOW_WAIT_NOT_ELAPSED`: it removes that one step, reports it in `dropped`, and keeps sending the session's later transitions and telemetry.
+
+  > **Warning — `client_bounded` trusts the phone.** Phone timestamps are claims, not proof. A modified app can backdate the arrival and charge the no-show fee without waiting. When a fee was charged on that basis, the session context carries `cancellationFeeBasis: 'client_bounded'` (otherwise `'server'`); it is a reserved context key, so only the server can write it. Review such fees against the recorded positions before treating them as final, or keep the default `waitTimeSource: 'server'`.
 - You can override `freeWindowSeconds`, `feeMinor`, `noShowFeeMinor`, `noShowWaitSeconds`, `onEarlyNoShow`, `waitTimeSource`, `maxClockDriftSeconds`, `chargeActors`, and `referenceState` per transition in `effect.params`. Because `APPLY_CANCELLATION_POLICY` is an external effect, Kinetik journals and executes it with a deterministic `idempotencyKey`.
 
 If you need bespoke fee math (for example, dynamic tiers or external waivers), register a `CUSTOM` effect handler on `createKinetikServer` and make sure it updates `paymentIntents`, `paymentStatus`, `capturedAmountMinor`, and `cancellationFeeMinor` and emits `payment.updated` so audits and later `REFUND_PAYMENT` effects stay consistent:
@@ -1415,7 +1489,7 @@ function QuoteSummary() {
 | App / Example | Command | Port / Output |
 | --- | --- | --- |
 | Reference Demo Script | `pnpm --filter @maetek/kinetik-example-rideshare demo` | CLI two-sided XL ride walkthrough |
-| Reference API Server | `pnpm --filter @maetek/kinetik-example-rideshare start` | `http://localhost:4000` (tokens: `metroride_admin`, `metroride_auditor`, `metroride_rider`, `metroride_driver`) |
+| Reference API Server | `pnpm --filter @maetek/kinetik-example-rideshare start` | `http://localhost:4000` (tokens: `metroride_admin`, `metroride_auditor`, `metroride_rider`, `metroride_driver`). With `CORS_ORIGINS` unset and `NODE_ENV` not `production`, it allows the local reference apps: `localhost` and `127.0.0.1` on `:1420`–`:1422`, plus the Tauri webview origins. In production, or for any other origin, set `CORS_ORIGINS` |
 | Customer App (Web / Tauri) | `pnpm --filter @maetek/kinetik-customer-app dev` | `http://localhost:1420` (Demo Mode + Driver Simulator) |
 | Operator App (Web / Tauri) | `pnpm --filter @maetek/kinetik-operator-app dev` | `http://localhost:1421` (Tunnel Offline Queue Demo) |
 | Kinetik Studio (Web / Tauri) | `pnpm --filter @maetek/kinetik-studio-app dev` | `http://localhost:1422` (Product Builder, Rule Sandbox, Graph Editor, Mobile Simulator) |
@@ -1423,7 +1497,7 @@ function QuoteSummary() {
 
 To launch any Tauri desktop window, run `pnpm --filter @maetek/kinetik-<app-name> tauri dev`.
 
-Kinetik Studio (`apps/studio-app`) publishes multi-artifact workspaces atomically via `POST /v1/admin/definitions/publish` (with automatic `404` fallback to sequential upserts reporting `Already published: ...` on partial failures) and tracks `baseWorkspace` in `STUDIO_STORAGE_KEY` for 3-way conflict rebase — auto-adopting untouched remote edits (`auto_take_remote`), preserving local-only changes (`auto_keep_local`), and prompting per-artifact only when both sides changed or no local baseline exists (`manual_required`).
+Kinetik Studio (`apps/studio-app`) publishes multi-artifact workspaces atomically via `POST /v1/admin/definitions/publish` (with automatic `404` fallback to sequential upserts reporting `Already published: ...` on partial failures) and tracks `baseWorkspace` in `STUDIO_STORAGE_KEY` so a rebase can compare each artifact with the version it started from — adopting untouched remote edits (`auto_take_remote`) and keeping local-only changes (`auto_keep_local`). A RuleSet changed on both sides is merged by rule id and by ruleset field (`merge_rules`), asking only where the same rule or field was changed differently, or changed on one side and deleted on the other. Products, workflows, and any artifact without a stored baseline still need a whole-artifact choice (`manual_required`).
 
 ---
 
@@ -1464,7 +1538,7 @@ For self-hosting Docker images, environment variables, Traefik routing, and oper
 
 ### Agent-First CLI & MCP (`@maetek/kinetik-cli`)
 
-`@maetek/kinetik-cli` helps coding agents **build, validate, and simulate** Kinetik checkouts locally before anything ships. `kinetik init` infers `namespace` from `package.json`, `kinetik generate screen` writes screen archetypes to the configured `domain.screensDir` (or `--screens-dir`), `kinetik validate` preserves workflow graph error codes (such as `REFUND_PAYLOAD_AMOUNT_KEY`) through Zod v4 `superRefine`, `kinetik simulate` checks early no-show wait windows (`onEarlyNoShow: 'reject'`), and `kinetik simulate --chaos` validates multi-intent hold + shortfall ledgers. Every CLI command supports `--json` so agents receive pure structured JSON on stdout without ANSI noise:
+`@maetek/kinetik-cli` helps coding agents **build, validate, and simulate** Kinetik checkouts locally before anything ships. `kinetik init` infers `namespace` from `package.json` and creates the `config/*` domain directories, `kinetik generate screen` writes screen archetypes to the configured `domain.screensDir` (or `--screens-dir`), `kinetik validate` preserves workflow graph error codes (such as `REFUND_PAYLOAD_AMOUNT_KEY`) through Zod v4 `superRefine`, `kinetik simulate` checks early no-show wait windows (`onEarlyNoShow: 'reject'`), and `kinetik simulate --chaos` validates multi-intent hold + shortfall ledgers. Every CLI command supports `--json` so agents receive pure structured JSON on stdout without ANSI noise:
 
 ```bash
 kinetik init --json
@@ -1479,6 +1553,11 @@ kinetik replay --input replay.json --candidate rules-v2.json --json
 kinetik reconcile --url https://api.example.com --token <admin-token> --dry-run --json
 kinetik mcp [--api-url https://api.example.com --token <token> --tenant <id>]   # Stdio JSON-RPC 2.0 MCP server
 ```
+
+- **`validate` results.** A configured domain directory that is missing is a `DOMAIN_DIR_MISSING` warning and fails `--strict`. One that exists but is empty is a `DOMAIN_DIR_EMPTY` entry in `notes` (no longer in `warnings`) and never fails. The summary line reads `Valid`, `Failed (strict): N/M files valid, K warnings`, or `Invalid`. `OPERATOR_METRICS_PAYLOAD_KEYS` is a warning too.
+- **Screens.** `validate` and `kinetik_validate_screen` reject an unknown `Kinetik.*` / `Kinetik<Name>` component with `UNKNOWN_COMPONENT` and a did-you-mean hint. Your app's own component names are not checked.
+- **`simulate --chaos`.** Each event accepts an optional ISO `timestamp` that moves the simulated clock forward (never backwards). Invalid input prints `Chaos not run: invalid input` followed by `path: message` lines; the JSON result carries `stage` (`input` means nothing ran) and `invariants.evaluated`.
+- **`simulate --invariants` / `--candidate`.** A scenario that fails validation no longer aborts the batch. It is reported as an `INVALID_SCENARIO` violation (`regression.invalidScenarios` for `--candidate`) with `ok: false`, and the other scenarios are still evaluated.
 
 #### Connecting an MCP Client
 
@@ -1515,12 +1594,12 @@ All tool arguments are validated with Zod before execution. Invalid arguments re
 | `kinetik_list_tokens` | `prefix?` | Lists W3C design tokens, CSS custom properties, brand palette, and target presets. |
 | `kinetik_list_components` | `category?` (`provider` \| `adaptive_primitive` \| `commerce_component`) | Returns verified `@maetek/kinetik-ui` component names and real prop keys (compile-time checked against exported component `Props`). |
 | `kinetik_get_archetype_rules` | `target?` (`web` \| `desktop` \| `mobile`) | Returns layout archetype constraints and reference screens. |
-| `kinetik_validate_screen` | `screen` \| `screenPath` | Validates a screen definition inline or from a JSON file against `@maetek/kinetik-ui/archetypes`. |
+| `kinetik_validate_screen` | `screen` \| `screenPath` | Validates a screen definition inline or from a JSON file against `@maetek/kinetik-ui/archetypes`, and rejects unknown `Kinetik.*` component names with `UNKNOWN_COMPONENT`. |
 | `kinetik_validate_domain` | `kind` (`config` \| `product` \| `ruleset` \| `workflow` \| `screen`), `document` \| `documentPath`, `registeredCustomEffects?` | Validates any Kinetik JSON document (including registered `CUSTOM` workflow effects) and returns structured error paths. |
 | `kinetik_simulate_pricing` | `product` \| `productPath`, `ruleSet` \| `ruleSetPath`, `cart`, `environment?` | Runs deterministic in-process `evaluatePricing()` and returns line items plus rule trace. |
 | `kinetik_simulate_workflow` | `product` \| `productPath`, `ruleSet` \| `ruleSetPath`, `workflow` \| `workflowPath`, `cart`, `environment?`, `registeredCustomEffects?`, `session?`, `events?`, `includeTraces?` | Runs pricing (validating inputs including `serviceTiers`) plus checkout workflow state machine transitions including `ASSIGN_OPERATOR`/`UNASSIGN_OPERATOR` and early no-show wait window checks (`APPLY_CANCELLATION_POLICY` with `onEarlyNoShow: 'reject'`; `includeTraces` defaults to `false` on passing runs). |
 | `kinetik_replay_pricing` | `session` \| `sessionPath`, `quote` \| `quotePath`, `product` \| `productPath`, `pinnedRuleSet` \| `pinnedRuleSetPath`, `candidateRuleSet?` \| `candidateRuleSetPath?` | Re-evaluates a session's stored quote (and metered final quote) against its pinned ruleset to prove zero drift, and optionally diffs against a candidate ruleset. |
-| `kinetik_check_rule_invariants` | `product` \| `productPath`, `ruleSet` \| `ruleSetPath`, `scenarios` \| `scenariosPath`, `options?`, `includeTraces?`, `includeLineItems?` | Checks non-negative totals, line-item sum equality, expected eligibility, min/max bounds, and monotonicity across a scenario matrix (`includeTraces` and `includeLineItems` default to `false` on passing scenarios, returning `lineItemCount` instead). |
+| `kinetik_check_rule_invariants` | `product` \| `productPath`, `ruleSet` \| `ruleSetPath`, `scenarios` \| `scenariosPath`, `options?`, `includeTraces?`, `includeLineItems?` | Checks non-negative totals, line-item sum equality, expected eligibility, min/max bounds, and monotonicity across a scenario matrix (`includeTraces` and `includeLineItems` default to `false` on passing scenarios, returning `lineItemCount` instead). A scenario that fails validation becomes an `INVALID_SCENARIO` violation (`ok: false`) and the rest are still evaluated. |
 | `kinetik_live_list_sessions` | `status?`, `state?`, `customerId?`, `operatorId?`, `limit?`, `cursor?`, `includeFullDetails?`, `tenantId?` | Lists live checkout sessions as compact summaries by default (`limit` default `20`; pass `includeFullDetails: true` for full objects; strictly read-only). |
 | `kinetik_live_get_session` | `sessionId`, `tenantId?` | Fetches a live checkout session, `currentStep`, `availableTransitions`, `pendingPayment`, quote summary, and payment ledger (strictly read-only). |
 | `kinetik_live_get_session_audit` | `sessionId`, `tenantId?` | Fetches `/v1/checkout/sessions/:id/audit` cryptographic quote-vs-charge audit record (strictly read-only). |

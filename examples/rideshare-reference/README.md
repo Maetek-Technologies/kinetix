@@ -28,7 +28,7 @@ pnpm --filter @maetek/kinetik-example-rideshare test    # Run Standard, XL & pro
 | `KINETIK_AUDITOR_TOKEN` | Optional read-only `'auditor'` Bearer token (recommended for live `kinetik mcp`) |
 | `KINETIK_OPERATOR_TOKEN` | Optional operator/driver Bearer token |
 | `KINETIK_CUSTOMER_TOKEN` | Optional customer/rider Bearer token |
-| `CORS_ORIGINS` | Comma-separated allowed browser origins |
+| `CORS_ORIGINS` | Comma-separated allowed browser origins. Unset in production: no browser origin is allowed. Unset outside production: defaults to the local reference apps (`http://localhost` and `http://127.0.0.1` on `:1420`-`:1422`, plus the Tauri webview origins `tauri://localhost` and `http://tauri.localhost`) |
 | `STRIPE_SECRET_KEY` | Optional; switches from `MemoryPaymentAdapter` to `StripePaymentAdapter` |
 | `STRIPE_WEBHOOK_SECRET` | Optional Stripe webhook signing secret for `/v1/webhooks/payments` |
 | `OIDC_ISSUER` | Optional OIDC issuer URL (paired with `OIDC_JWKS_URI`) to enable JWT auth via `createOidcJwksVerifier` |

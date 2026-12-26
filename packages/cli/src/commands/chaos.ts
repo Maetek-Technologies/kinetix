@@ -9,6 +9,7 @@ import {
   CartContextSchema,
   type CheckoutSession,
   EnvironmentContextSchema,
+  KinetikValidationError,
   type PaymentIntentRecord,
   type QuoteResult,
   validateProduct,
@@ -58,15 +59,35 @@ export const ChaosSimulationInputSchema = z.object({
         }),
         payload: z.record(z.string(), z.unknown()).optional(),
         idempotencyKey: z.string().min(1).optional(),
+        /**
+         * ISO-8601 server time at which this event is delivered. Advances the simulated clock
+         * (never backwards); an event without a timestamp runs at the current clock.
+         */
+        timestamp: z
+          .string()
+          .min(1)
+          .refine((value) => Number.isFinite(Date.parse(value)), {
+            message: 'Expected an ISO-8601 timestamp',
+          })
+          .optional(),
       }),
     )
     .default([]),
 });
 
+/**
+ * How far a chaos run got before it stopped:
+ * `input` (nothing ran: the input file was invalid), `quote`, `session`, `event`
+ * (a workflow event was refused or failed), or `completed` (every event was delivered).
+ */
+export type ChaosSimulationStage = 'input' | 'quote' | 'session' | 'event' | 'completed';
+
 export interface ChaosSimulationResult {
   ok: boolean;
   command: 'simulate';
   mode: 'chaos';
+  /** Where the run stopped. `input` means no simulation ran at all. */
+  stage: ChaosSimulationStage;
   quote?: QuoteResult;
   finalState?: string;
   retriesPerformed: number;
@@ -75,13 +96,69 @@ export interface ChaosSimulationResult {
   operationLog: MemoryPaymentOperationLogEntry[];
   invariants: {
     singleChargePreserved: boolean;
+    /**
+     * `true` when the payment ledger was actually checked. When `false`, no payment step ran
+     * and `singleChargePreserved` carries no information.
+     */
+    evaluated: boolean;
     details: string[];
   };
   error?: {
     event?: string;
     code?: string;
     message: string;
+    issues?: Array<{ path: string; message: string; code?: string }>;
   };
+}
+
+type ChaosInputIssue = { path: string; message: string; code?: string };
+
+class ChaosInputError extends Error {
+  constructor(readonly issues: ChaosInputIssue[]) {
+    super(
+      [
+        'Invalid chaos simulation input:',
+        ...issues.map((issue) => `  ${issue.path}: ${issue.message}`),
+      ].join('\n'),
+    );
+    this.name = 'ChaosInputError';
+  }
+}
+
+function joinIssuePath(prefix: string, issuePath: string): string {
+  const cleaned = issuePath === '$' ? '' : issuePath;
+  if (!prefix) {
+    return cleaned || '$';
+  }
+  return cleaned ? `${prefix}.${cleaned}` : prefix;
+}
+
+/** Runs one input-parsing step, rethrowing Zod and Kinetik validation errors as `path: message` issues. */
+function parseChaosSection<T>(prefix: string, parse: () => T): T {
+  try {
+    return parse();
+  } catch (error) {
+    if (error instanceof z.ZodError) {
+      throw new ChaosInputError(
+        error.issues.map((issue) => ({
+          path: joinIssuePath(prefix, issue.path.map(String).join('.')),
+          message: issue.message,
+        })),
+      );
+    }
+    if (error instanceof KinetikValidationError) {
+      throw new ChaosInputError(
+        error.issues.length > 0
+          ? error.issues.map((issue) => ({
+              path: joinIssuePath(prefix, issue.path || ''),
+              message: issue.message,
+              ...(issue.code ? { code: issue.code } : {}),
+            }))
+          : [{ path: prefix || '$', message: error.message }],
+      );
+    }
+    throw error;
+  }
 }
 
 const DEFAULT_CHAOS_FAULTS: MemoryPaymentFault[] = [
@@ -101,7 +178,7 @@ export function evaluateChaosPaymentInvariant(
   session: CheckoutSession | null,
   paymentIntents: readonly PaymentIntentRecord[],
   operationLog: readonly MemoryPaymentOperationLogEntry[],
-): { singleChargePreserved: boolean; details: string[] } {
+): { singleChargePreserved: boolean; evaluated: boolean; details: string[] } {
   const capturedIntents = paymentIntents.filter((intent) => intent.status === 'captured');
   const totalCapturedMinor = capturedIntents.reduce(
     (sum, intent) => sum + intent.capturedAmountMinor,
@@ -192,7 +269,7 @@ export function evaluateChaosPaymentInvariant(
     `Idempotent cache replays: ${operationLog.filter((entry) => entry.replayedFromCache).length}`,
   ];
 
-  return { singleChargePreserved, details };
+  return { singleChargePreserved, evaluated: true, details };
 }
 
 /**
@@ -203,24 +280,39 @@ export function evaluateChaosPaymentInvariant(
 export async function runChaosSimulation(input: unknown): Promise<ChaosSimulationResult> {
   const faultsInjected: MemoryPaymentFault[] = [];
   let retriesPerformed = 0;
+  let stage: ChaosSimulationStage = 'input';
 
   try {
-    const spec = ChaosSimulationInputSchema.parse(input);
-    const product = validateProduct(spec.product);
-    const ruleSet = validateRuleSet(spec.ruleSet);
-    const workflow = validateWorkflow(spec.workflow);
-    const cart = CartContextSchema.parse(spec.cart);
-    const environment = EnvironmentContextSchema.parse(
-      spec.environment ?? { timestamp: '2026-01-01T12:00:00.000Z' },
+    const spec = parseChaosSection('', () => ChaosSimulationInputSchema.parse(input));
+    const product = parseChaosSection('product', () => validateProduct(spec.product));
+    const ruleSet = parseChaosSection('ruleSet', () => validateRuleSet(spec.ruleSet));
+    const workflow = parseChaosSection('workflow', () => validateWorkflow(spec.workflow));
+    const cart = parseChaosSection('cart', () => CartContextSchema.parse(spec.cart));
+    const environment = parseChaosSection('environment', () =>
+      EnvironmentContextSchema.parse(spec.environment ?? { timestamp: '2026-01-01T12:00:00.000Z' }),
     );
 
     const tenantId = product.tenantId;
-    const timestamp = spec.session?.timestamp ?? environment.timestamp;
+    // Mutable simulated clock shared by the server and the payment adapter. Each event's
+    // optional `timestamp` moves it forward before the event is delivered.
+    let clock = spec.session?.timestamp ?? environment.timestamp;
+    const now = () => clock;
+    const advanceClock = (next: string | undefined) => {
+      if (next === undefined) {
+        return;
+      }
+      const nextMs = Date.parse(next);
+      const currentMs = Date.parse(clock);
+      if (Number.isFinite(nextMs) && (!Number.isFinite(currentMs) || nextMs > currentMs)) {
+        clock = next;
+      }
+    };
     const faults = spec.faults ?? DEFAULT_CHAOS_FAULTS;
     faultsInjected.push(...faults);
+    stage = 'quote';
 
     const storage = new MemoryStorageAdapter();
-    const payments = new MemoryPaymentAdapter({ now: () => timestamp, faults });
+    const payments = new MemoryPaymentAdapter({ now, faults });
     const eventBus = new MemoryEventBusAdapter();
 
     const seededProduct = {
@@ -240,7 +332,7 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
       storage,
       payments,
       eventBus,
-      now: () => timestamp,
+      now,
       allowClientPricingContext: true,
       transitionLeaseSeconds: 0,
       auth: {
@@ -291,12 +383,14 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
         ok: false,
         command: 'simulate',
         mode: 'chaos',
+        stage: 'quote',
         retriesPerformed,
         faultsInjected,
         paymentIntents: payments.listIntents(tenantId),
         operationLog: payments.getOperationLog(),
         invariants: {
           singleChargePreserved: true,
+          evaluated: false,
           details: ['Quote creation failed before payment'],
         },
         error: {
@@ -307,6 +401,7 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
     }
 
     const quote = quoteJson.data.quote.result;
+    stage = 'session';
     const createRes = await server.app.request('/v1/checkout/sessions', {
       method: 'POST',
       headers: {
@@ -330,6 +425,7 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
         ok: false,
         command: 'simulate',
         mode: 'chaos',
+        stage: 'session',
         quote,
         retriesPerformed,
         faultsInjected,
@@ -337,6 +433,7 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
         operationLog: payments.getOperationLog(),
         invariants: {
           singleChargePreserved: true,
+          evaluated: false,
           details: ['Session creation failed before events'],
         },
         error: {
@@ -349,6 +446,7 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
     const sessionId = createJson.data.session.id;
     let finalState = createJson.data.session.currentState;
     const maxRetries = spec.maxRetries ?? 3;
+    stage = 'event';
 
     for (let idx = 0; idx < spec.events.length; idx += 1) {
       const step = spec.events[idx];
@@ -356,6 +454,8 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
         continue;
       }
       const idempotencyKey = step.idempotencyKey ?? `chaos_step_${idx}_${step.event}`;
+      // Retries of the same step reuse the same simulated time.
+      advanceClock(step.timestamp);
       let succeeded = false;
 
       for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -400,6 +500,7 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
           ok: false,
           command: 'simulate',
           mode: 'chaos',
+          stage: 'event',
           quote,
           finalState,
           retriesPerformed,
@@ -430,6 +531,7 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
       ok: invariants.singleChargePreserved,
       command: 'simulate',
       mode: 'chaos',
+      stage: 'completed',
       quote,
       finalState,
       retriesPerformed,
@@ -443,13 +545,22 @@ export async function runChaosSimulation(input: unknown): Promise<ChaosSimulatio
       ok: false,
       command: 'simulate',
       mode: 'chaos',
+      stage,
       retriesPerformed,
       faultsInjected,
       paymentIntents: [],
       operationLog: [],
-      invariants: { singleChargePreserved: false, details: [] },
+      invariants: {
+        singleChargePreserved: false,
+        evaluated: false,
+        details:
+          stage === 'input'
+            ? ['Simulation did not run: the input was invalid']
+            : ['Simulation aborted by an unexpected error; the payment ledger was not checked'],
+      },
       error: {
         message: error instanceof Error ? error.message : String(error),
+        ...(error instanceof ChaosInputError ? { issues: error.issues } : {}),
       },
     };
   }

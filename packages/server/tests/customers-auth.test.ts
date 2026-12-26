@@ -461,6 +461,52 @@ describe('Customer profiles & multi-IdP OIDC/JWKS auth', () => {
     expect(res.status).toBe(401);
   });
 
+  it('reports expiresAt (exp plus clock tolerance) on the identity and the auth context', async () => {
+    const { nowSeconds, nowIso, rsaPair, verifier } = await createRsaVerifierSetup();
+    const token = await signJwt('RS256', 'clerk-1', rsaPair.privateKey, {
+      iss: 'https://clerk.example.com',
+      aud: 'kinetik-api',
+      sub: 'clerk_user_exp',
+      exp: nowSeconds + 600,
+    });
+    const request = () =>
+      new Request('https://api.example.com/v1/admin/events/stream', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+    // Default clockToleranceSeconds is 60: requests are accepted until exp + 60 s.
+    const expected = new Date((nowSeconds + 660) * 1000).toISOString();
+
+    expect((await verifier.verify(request()))?.expiresAt).toBe(expected);
+
+    const withoutStorage = createMultiIdpAuth({ providers: [verifier] });
+    expect((await withoutStorage.verifyRequest(request()))?.expiresAt).toBe(expected);
+
+    const withStorage = createMultiIdpAuth({
+      storage: new MemoryStorageAdapter(),
+      now: nowIso,
+      providers: [verifier],
+    });
+    const resolved = await withStorage.verifyRequest(request());
+    expect(resolved?.customerId).toBeDefined();
+    expect(resolved?.expiresAt).toBe(expected);
+
+    // Static tokens never expire, so they carry no expiresAt.
+    const staticAuth = createMultiIdpAuth({
+      providers: [
+        createStaticTokenVerifier({
+          tokens: { admin_tok: { tenantId: 'tnt_1', role: 'admin', subject: 'usr_admin' } },
+        }),
+      ],
+    });
+    const staticContext = await staticAuth.verifyRequest(
+      new Request('https://api.example.com/v1/health', {
+        headers: { Authorization: 'Bearer admin_tok' },
+      }),
+    );
+    expect(staticContext).not.toBeNull();
+    expect(staticContext && 'expiresAt' in staticContext).toBe(false);
+  });
+
   it('rejects OIDC tokens with non-finite or string exp', async () => {
     const { nowSeconds, rsaPair, verifier } = await createRsaVerifierSetup();
     const { verifier: verifierRelaxed } = await createRsaVerifierSetup({

@@ -53,7 +53,7 @@ import {
   or,
   sql,
 } from 'drizzle-orm';
-import type { PgDatabase, PgQueryResultHKT } from 'drizzle-orm/pg-core';
+import { type PgDatabase, type PgQueryResultHKT, getTableConfig } from 'drizzle-orm/pg-core';
 import {
   kinetikCustomerIdentities,
   kinetikCustomers,
@@ -63,6 +63,7 @@ import {
   kinetikReservations,
   kinetikRuleSetVersions,
   kinetikRuleSets,
+  kinetikSchema,
   kinetikSessionTelemetry,
   kinetikSessions,
   kinetikStock,
@@ -113,6 +114,28 @@ const REQUIRED_KINETIK_TABLES = [
   'kinetik_customers',
   'kinetik_customer_identities',
 ] as const;
+
+/** Every column the adapter expects, read from the Drizzle schema so the list cannot drift. */
+const REQUIRED_KINETIK_COLUMNS: ReadonlyArray<{ table: string; column: string }> = Object.values(
+  kinetikSchema,
+).flatMap((table) => {
+  const config = getTableConfig(table);
+  return config.columns.map((column) => ({ table: config.name, column: column.name }));
+});
+
+function toHealthRows(result: unknown): Array<Record<string, unknown>> | null {
+  if (Array.isArray(result)) {
+    return result as Array<Record<string, unknown>>;
+  }
+  if (
+    typeof result === 'object' &&
+    result !== null &&
+    Array.isArray((result as { rows?: unknown }).rows)
+  ) {
+    return (result as { rows: Array<Record<string, unknown>> }).rows;
+  }
+  return null;
+}
 
 type ReservationRow = typeof kinetikReservations.$inferSelect;
 
@@ -1878,34 +1901,75 @@ export class PostgresStorageAdapter implements StorageAdapter {
         REQUIRED_KINETIK_TABLES.map((name) => sql`${name}`),
         sql`, `,
       );
-      const result = await this.db.execute<{ name: string }>(sql`
+      const tableRows = toHealthRows(
+        await this.db.execute<{ name: string }>(sql`
         SELECT t.name
         FROM unnest(ARRAY[${tableNames}]::text[]) AS t(name)
         WHERE to_regclass(t.name) IS NULL
-      `);
-      let rows: Array<{ name?: unknown }>;
-      if (Array.isArray(result)) {
-        rows = result;
-      } else if (
-        typeof result === 'object' &&
-        result !== null &&
-        Array.isArray((result as { rows?: unknown }).rows)
-      ) {
-        rows = (result as { rows: Array<{ name?: unknown }> }).rows;
-      } else {
+      `),
+      );
+      if (tableRows === null) {
         return {
           ok: false,
           message: 'Unexpected database health check result shape',
         };
       }
-      const missingTables = rows
+      const missingTables = tableRows
         .map((row) => row.name)
         .filter((name): name is string => typeof name === 'string');
-      if (missingTables.length > 0) {
+
+      // A table that exists but lacks a column added by a later release fails every read.
+      const columnTables = sql.join(
+        REQUIRED_KINETIK_COLUMNS.map((entry) => sql`${entry.table}`),
+        sql`, `,
+      );
+      const columnNames = sql.join(
+        REQUIRED_KINETIK_COLUMNS.map((entry) => sql`${entry.column}`),
+        sql`, `,
+      );
+      const columnRows = toHealthRows(
+        await this.db.execute<{ table_name: string; column_name: string }>(sql`
+        SELECT e.table_name, e.column_name
+        FROM unnest(ARRAY[${columnTables}]::text[], ARRAY[${columnNames}]::text[])
+          AS e(table_name, column_name)
+        WHERE to_regclass(e.table_name) IS NOT NULL
+          AND NOT EXISTS (
+            SELECT 1
+            FROM pg_attribute a
+            WHERE a.attrelid = to_regclass(e.table_name)
+              AND a.attname = e.column_name
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+          )
+      `),
+      );
+      if (columnRows === null) {
         return {
           ok: false,
-          missingTables,
-          message: `Missing required Kinetik database tables: ${missingTables.join(', ')}. Run Kinetik migrations before starting this release.`,
+          message: 'Unexpected database health check result shape',
+        };
+      }
+      const missingColumns = columnRows
+        .filter(
+          (row): row is { table_name: string; column_name: string } =>
+            typeof row.table_name === 'string' && typeof row.column_name === 'string',
+        )
+        .map((row) => `${row.table_name}.${row.column_name}`);
+
+      if (missingTables.length > 0 || missingColumns.length > 0) {
+        const problems = [
+          ...(missingTables.length > 0
+            ? [`Missing required Kinetik database tables: ${missingTables.join(', ')}.`]
+            : []),
+          ...(missingColumns.length > 0
+            ? [`Missing required Kinetik database columns: ${missingColumns.join(', ')}.`]
+            : []),
+        ];
+        return {
+          ok: false,
+          ...(missingTables.length > 0 ? { missingTables } : {}),
+          ...(missingColumns.length > 0 ? { missingColumns } : {}),
+          message: `${problems.join(' ')} Run Kinetik migrations before starting this release.`,
         };
       }
       return { ok: true };

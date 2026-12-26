@@ -2484,3 +2484,205 @@ describe('operator live feed, Last-Event-ID replay, and compact snapshots', () =
     latestSpy.mockRestore();
   });
 });
+
+describe('ride stream shares one session read per position (rideshare-test-5 #140)', () => {
+  for (const mode of ['plain', 'live-auth'] as const) {
+    it(`reads the session once per telemetry ping for 0, 1 and 10 viewers (${mode} branch)`, async () => {
+      const riders: Record<string, KinetikAuthContext> = {};
+      for (let i = 1; i <= 10; i += 1) {
+        riders[`Bearer viewer${i}`] = {
+          userId: 'u_rider_1',
+          role: 'customer',
+          tenantId: 'tnt_live',
+        };
+      }
+      const baseTokens: Record<string, KinetikAuthContext> = {
+        'Bearer rider1': { userId: 'u_rider_1', role: 'customer', tenantId: 'tnt_live' },
+        'Bearer driverA': { userId: 'drv_A', role: 'operator', tenantId: 'tnt_live' },
+        ...riders,
+      };
+      const baseBus = new MemoryEventBusAdapter();
+      let sessionSubscriptions = 0;
+      let sessionUnsubscriptions = 0;
+      const trackedBus: EventBusAdapter = {
+        publish: (event) => baseBus.publish(event),
+        subscribe: (t, sid, handler) => {
+          sessionSubscriptions += 1;
+          const unsub = baseBus.subscribe(t, sid, handler);
+          return () => {
+            sessionUnsubscriptions += 1;
+            unsub();
+          };
+        },
+        subscribeTenant: (t, handler) => baseBus.subscribeTenant(t, handler),
+        listTenantEventsAfter: (t, id, opts) => baseBus.listTenantEventsAfter(t, id, opts),
+      };
+      const { server, storage, reqJson, createSessionFor } = await createLiveStreamFixture(
+        {
+          auth: {
+            verifyRequest: (req) => baseTokens[req.headers.get('Authorization') ?? ''] ?? null,
+          },
+          ...(mode === 'live-auth' ? { authorizeSession: () => true } : {}),
+        },
+        trackedBus,
+      );
+      const sessionId = await createSessionFor('Bearer rider1');
+      for (const [bearer, event] of [
+        ['Bearer rider1', 'REQUEST_RIDE'],
+        ['Bearer driverA', 'CLAIM'],
+      ] as const) {
+        expect(
+          (
+            await reqJson(bearer, 'POST', `/v1/checkout/sessions/${sessionId}/events`, {
+              event,
+              payload: { paymentMethodId: 'pm_1' },
+            })
+          ).status,
+        ).toBe(200);
+      }
+
+      const getSessionById = vi.spyOn(storage, 'getSessionById');
+      const ping = async (lat: number) => {
+        const before = getSessionById.mock.calls.length;
+        const res = await reqJson(
+          'Bearer driverA',
+          'POST',
+          `/v1/checkout/sessions/${sessionId}/telemetry`,
+          {
+            coordinates: { lat, lng: -122.4 },
+          },
+        );
+        expect(res.status).toBe(202);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        return getSessionById.mock.calls.length - before;
+      };
+
+      const readsWithNobody = await ping(37.7);
+
+      const viewers: Array<{
+        ctrl: AbortController;
+        reader: Awaited<ReturnType<typeof openStreamReader>>;
+      }> = [];
+      const addViewer = async (index: number) => {
+        const ctrl = new AbortController();
+        const res = await server.fetch(
+          new Request(`http://localhost/v1/checkout/sessions/${sessionId}/stream`, {
+            headers: { Authorization: `Bearer viewer${index}` },
+            signal: ctrl.signal,
+          }),
+        );
+        expect(res.status).toBe(200);
+        const reader = await openStreamReader(res);
+        expect((await reader.readUntil(1))[0]?.event).toBe('session.snapshot');
+        viewers.push({ ctrl, reader });
+      };
+
+      await addViewer(1);
+      const readsWithOne = await ping(37.71);
+      for (let i = 2; i <= 10; i += 1) {
+        await addViewer(i);
+      }
+      const readsWithTen = await ping(37.72);
+
+      expect(readsWithOne).toBe(readsWithNobody + 1);
+      expect(readsWithTen).toBe(readsWithOne);
+      // All ten viewers share one event-bus subscription for the ride.
+      expect(sessionSubscriptions).toBe(1);
+
+      // Every viewer still gets each position exactly once and in order.
+      const expectedFrames = viewers.map((_, index) => (index === 0 ? 3 : 2));
+      for (const [index, viewer] of viewers.entries()) {
+        const frames = await viewer.reader.readUntil(expectedFrames[index] ?? 2);
+        const telemetry = frames.filter((frame) => frame.event === 'session.telemetry');
+        const lats = telemetry.map((frame) => (frame.data.data.coordinates as { lat: number }).lat);
+        expect(lats).toEqual(index === 0 ? [37.71, 37.72] : [37.72]);
+      }
+
+      // A lookup failure fails closed for everyone and is still one read.
+      getSessionById.mockImplementationOnce(async () => {
+        throw new Error('db down');
+      });
+      const failingBefore = getSessionById.mock.calls.length;
+      await baseBus.publish({
+        id: 'evt_manual_fail',
+        type: 'session.telemetry',
+        tenantId: 'tnt_live',
+        sessionId,
+        timestamp: '2026-12-25T15:00:00Z',
+        data: { actorId: 'drv_A', actorRole: 'operator', coordinates: { lat: 1, lng: 1 } },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(getSessionById.mock.calls.length - failingBefore).toBe(1);
+      if (mode === 'plain') {
+        for (const viewer of viewers) {
+          expect(viewer.reader.getFrames().some((frame) => frame.id === 'evt_manual_fail')).toBe(
+            false,
+          );
+        }
+      }
+
+      for (const viewer of viewers) {
+        viewer.ctrl.abort();
+        await viewer.reader.close();
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(sessionUnsubscriptions).toBe(1);
+
+      // A viewer that connects later gets a fresh subscription.
+      await addViewer(1);
+      expect(sessionSubscriptions).toBe(2);
+      viewers.at(-1)?.ctrl.abort();
+      getSessionById.mockRestore();
+    });
+  }
+
+  it('suppresses stale operator telemetry for every viewer with one read', async () => {
+    const { server, storage, eventBus, reqJson, createSessionFor } =
+      await createLiveStreamFixture();
+    const sessionId = await createSessionFor('Bearer rider1');
+    await reqJson('Bearer rider1', 'POST', `/v1/checkout/sessions/${sessionId}/events`, {
+      event: 'REQUEST_RIDE',
+      payload: { paymentMethodId: 'pm_1' },
+    });
+    await reqJson('Bearer driverA', 'POST', `/v1/checkout/sessions/${sessionId}/events`, {
+      event: 'CLAIM',
+    });
+
+    const readers: Array<Awaited<ReturnType<typeof openStreamReader>>> = [];
+    const ctrls: AbortController[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const ctrl = new AbortController();
+      const res = await server.fetch(
+        new Request(`http://localhost/v1/checkout/sessions/${sessionId}/stream`, {
+          headers: { Authorization: 'Bearer rider1' },
+          signal: ctrl.signal,
+        }),
+      );
+      const reader = await openStreamReader(res);
+      await reader.readUntil(1);
+      readers.push(reader);
+      ctrls.push(ctrl);
+    }
+
+    const getSessionById = vi.spyOn(storage, 'getSessionById');
+    const telemetry = (id: string, actorId: string): KinetikStreamEvent => ({
+      id,
+      type: 'session.telemetry',
+      tenantId: 'tnt_live',
+      sessionId,
+      timestamp: '2026-12-25T15:00:00Z',
+      data: { actorId, actorRole: 'operator', coordinates: { lat: 1, lng: 1 } },
+    });
+    await eventBus.publish(telemetry('evt_rival', 'drv_B'));
+    await eventBus.publish(telemetry('evt_assigned', 'drv_A'));
+    for (const reader of readers) {
+      const frames = await reader.readUntil(2);
+      expect(frames.map((frame) => frame.id).slice(1)).toEqual(['evt_assigned']);
+    }
+    expect(getSessionById).toHaveBeenCalledTimes(2);
+    for (const ctrl of ctrls) {
+      ctrl.abort();
+    }
+    getSessionById.mockRestore();
+  });
+});

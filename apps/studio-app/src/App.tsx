@@ -33,7 +33,9 @@ import {
   type RebaseArtifactPlan,
   type StudioBaseSnapshot,
   buildRebasePlan,
+  describeRuleSetMergeConflict,
   detectPublishConflicts,
+  mergeRuleSet,
 } from './utils/publish-diff';
 
 export type StudioTab = 'product' | 'rules' | 'workflow' | 'simulator';
@@ -68,6 +70,13 @@ function cloneBaseSnapshot(snapshot: StudioBaseSnapshot): StudioBaseSnapshot {
 
 function rebaseItemKey(item: Pick<RebaseArtifactPlan, 'kind' | 'id'>): string {
   return `${item.kind}:${item.id}`;
+}
+
+function mergeChoiceKey(
+  item: Pick<RebaseArtifactPlan, 'kind' | 'id'>,
+  conflictKey: string,
+): string {
+  return `${rebaseItemKey(item)}::${conflictKey}`;
 }
 
 function parseOptionalBaseWorkspace(raw: unknown): StudioBaseSnapshot | null {
@@ -352,8 +361,12 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     );
   }, [products, ruleSet, workflow, baseWorkspace, publishConflicts]);
 
-  const hasUnresolvedManualChoices = rebasePlan.some(
-    (item) => item.resolution === 'manual_required' && !manualChoices[rebaseItemKey(item)],
+  const hasUnresolvedManualChoices = rebasePlan.some((item) =>
+    item.resolution === 'merge_rules'
+      ? (item.ruleSetMerge?.conflicts ?? []).some(
+          (conflict) => !manualChoices[mergeChoiceKey(item, conflict.key)],
+        )
+      : item.resolution === 'manual_required' && !manualChoices[rebaseItemKey(item)],
   );
 
   const clearConflictState = () => {
@@ -659,12 +672,46 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     if (rebasePlan.length === 0 || hasUnresolvedManualChoices) return;
 
     const productResolutions = new Map<string, { choice: 'local' | 'remote'; remote: Product }>();
-    let ruleSetResolution: { choice: 'local' | 'remote'; remote: RuleSet } | null = null;
+    let ruleSetResolution: {
+      choice: 'local' | 'remote' | 'merged';
+      remote: RuleSet;
+      merged?: RuleSet;
+    } | null = null;
     let workflowResolution: { choice: 'local' | 'remote'; remote: CheckoutWorkflow } | null = null;
     const adoptedSummaries: string[] = [];
     const keptSummaries: string[] = [];
+    const mergedSummaries: string[] = [];
 
     for (const item of rebasePlan) {
+      if (item.resolution === 'merge_rules' && item.kind === 'ruleSet' && baseWorkspace) {
+        const conflictChoices: Record<string, 'local' | 'remote'> = {};
+        for (const conflict of item.ruleSetMerge?.conflicts ?? []) {
+          const picked = manualChoices[mergeChoiceKey(item, conflict.key)];
+          if (picked) {
+            conflictChoices[conflict.key] = picked;
+          }
+        }
+        const result = mergeRuleSet(
+          baseWorkspace.ruleSet,
+          item.local as RuleSet,
+          item.remote as RuleSet,
+          conflictChoices,
+        );
+        if (!result || result.unresolved.length > 0) {
+          return;
+        }
+        ruleSetResolution = {
+          choice: 'merged',
+          remote: item.remote as RuleSet,
+          merged: result.merged,
+        };
+        const picks = result.conflicts.length;
+        mergedSummaries.push(
+          `${item.label} (${item.id} → v${item.remote.version}, ${result.autoMerged.length} automatic${picks > 0 ? `, ${picks} chosen` : ''})`,
+        );
+        continue;
+      }
+
       const choice: 'local' | 'remote' =
         item.resolution === 'auto_take_remote'
           ? 'remote'
@@ -701,9 +748,11 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     if (ruleSetResolution) {
       const nextRuleSetResolution = ruleSetResolution;
       setRuleSet((prev) =>
-        nextRuleSetResolution.choice === 'remote'
-          ? cloneArtifact(nextRuleSetResolution.remote)
-          : { ...prev, version: nextRuleSetResolution.remote.version },
+        nextRuleSetResolution.choice === 'merged' && nextRuleSetResolution.merged
+          ? cloneArtifact(nextRuleSetResolution.merged)
+          : nextRuleSetResolution.choice === 'remote'
+            ? cloneArtifact(nextRuleSetResolution.remote)
+            : { ...prev, version: nextRuleSetResolution.remote.version },
       );
     }
     if (workflowResolution) {
@@ -741,6 +790,9 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
     }
     if (keptSummaries.length > 0) {
       summaryParts.push(`kept local ${keptSummaries.join(', ')}`);
+    }
+    if (mergedSummaries.length > 0) {
+      summaryParts.push(`merged by rule ${mergedSummaries.join(', ')}`);
     }
 
     clearConflictState();
@@ -1099,6 +1151,80 @@ export function App({ publishClient, initialTab = 'product' }: StudioAppProps) {
                             Changed locally only — will keep local changes on server v
                             {item.remote.version}
                           </p>
+                        ) : item.resolution === 'merge_rules' && item.ruleSetMerge ? (
+                          <div data-testid={`rebase-merge-${item.kind}-${item.id}`}>
+                            <p
+                              className="conflict-resolution-note auto-keep"
+                              data-testid={`rebase-resolution-${item.kind}-${item.id}`}
+                            >
+                              {item.ruleSetMerge.conflicts.length === 0
+                                ? `Changed locally and on the server in different places — will merge by rule onto server v${item.remote.version}, nothing to choose`
+                                : `Changed locally and on the server — will merge by rule onto server v${item.remote.version}; choose for ${item.ruleSetMerge.conflicts.length} overlapping change(s) below`}
+                            </p>
+                            {item.ruleSetMerge.autoMerged.length > 0 ? (
+                              <ul
+                                className="conflict-diff-list"
+                                data-testid={`rebase-merge-auto-${item.kind}-${item.id}`}
+                              >
+                                {item.ruleSetMerge.autoMerged.map((line) => (
+                                  <li key={line}>{line}</li>
+                                ))}
+                              </ul>
+                            ) : null}
+                            {item.ruleSetMerge.conflicts.map((conflict) => {
+                              const choiceKey = mergeChoiceKey(item, conflict.key);
+                              const picked = manualChoices[choiceKey];
+                              const localGone = conflict.local === undefined;
+                              const remoteGone = conflict.remote === undefined;
+                              return (
+                                <fieldset
+                                  key={conflict.key}
+                                  className="conflict-choice-group"
+                                  data-testid={`rebase-merge-choice-${conflict.key}`}
+                                >
+                                  <legend>
+                                    {describeRuleSetMergeConflict(conflict)} — choose:
+                                  </legend>
+                                  <label className="inline-check">
+                                    <input
+                                      type="radio"
+                                      name={`rebase-merge-choice-${choiceKey}`}
+                                      value="local"
+                                      aria-label={`${conflict.key}: ${localGone ? 'keep my deletion' : 'keep my version'}`}
+                                      checked={picked === 'local'}
+                                      onChange={() =>
+                                        setManualChoices((prev) => ({
+                                          ...prev,
+                                          [choiceKey]: 'local',
+                                        }))
+                                      }
+                                    />
+                                    <span>
+                                      {localGone ? 'Keep My Deletion' : 'Keep My Version'}
+                                    </span>
+                                  </label>
+                                  <label className="inline-check">
+                                    <input
+                                      type="radio"
+                                      name={`rebase-merge-choice-${choiceKey}`}
+                                      value="remote"
+                                      aria-label={`${conflict.key}: ${remoteGone ? 'take server deletion' : 'take server version'}`}
+                                      checked={picked === 'remote'}
+                                      onChange={() =>
+                                        setManualChoices((prev) => ({
+                                          ...prev,
+                                          [choiceKey]: 'remote',
+                                        }))
+                                      }
+                                    />
+                                    <span>
+                                      {remoteGone ? 'Take Server Deletion' : 'Take Server Version'}
+                                    </span>
+                                  </label>
+                                </fieldset>
+                              );
+                            })}
+                          </div>
                         ) : (
                           <fieldset
                             className="conflict-choice-group"

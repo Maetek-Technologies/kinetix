@@ -1573,4 +1573,45 @@ describe('multi-intent payment ledger, COLLECT_PAYMENT_SHORTFALL, and multi-char
     expect(defaultApplied.status).toBe(200);
     expect(defaultApplied.body.data.session.context.refundedAmountMinor).toBe(200);
   });
+
+  it('135: refuses a back-office refund payload that carries any number without refundAmountMinor', async () => {
+    const t = await setupRideFlow();
+    const { sessionId } = await t.createAuthorizedRide(1414);
+    expect(
+      (await t.send(sessionId, 'COMPLETE', { actualMetrics: { fareMinor: 3627 } }, 'driver'))
+        .status,
+    ).toBe(200);
+
+    // $1.00 under an unknown name used to refund the whole fare.
+    const rejected = await t.send(sessionId, 'PARTIAL_REFUND', { refundCents: 100 }, 'admin');
+    const error = rejected.body.error as { code: string; message?: string };
+    expect(rejected.status).toBe(422);
+    expect(error.code).toBe('INVALID_TRANSITION_PAYLOAD');
+    expect(error.message).toContain('refundCents');
+    expect(error.message).toContain('refundAmountMinor');
+
+    expect(
+      t.payments
+        .getOperationLog()
+        .filter((op) => op.operation === 'refund' && op.sessionId === sessionId),
+    ).toHaveLength(0);
+    const inspected = await t.get(sessionId, 'admin');
+    expect(inspected.body.data.session.pendingTransition).toBeUndefined();
+    expect(inspected.body.data.session.context.refundedAmountMinor ?? 0).toBe(0);
+
+    // A number next to refundAmountMinor is fine; the named amount is what is refunded.
+    const partial = await t.send(
+      sessionId,
+      'PARTIAL_REFUND',
+      { refundAmountMinor: 100, refundCents: 100 },
+      'admin',
+    );
+    expect(partial.status).toBe(200);
+    expect(partial.body.data.session.context.refundedAmountMinor).toBe(100);
+
+    // No numbers at all is still a full refund.
+    const full = await t.send(sessionId, 'REFUND', { reason: 'goodwill' }, 'admin');
+    expect(full.status).toBe(200);
+    expect(full.body.data.session.context.refundedAmountMinor).toBe(3627);
+  });
 });

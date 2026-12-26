@@ -275,7 +275,7 @@ describe('validate & simulate commands', () => {
     expect(parsed.warnings).toEqual([]);
   });
 
-  it('emits warnings for missing or empty configured domain directories and fails under strict: true', async () => {
+  it('warns (and fails strict) for missing configured domain directories, but only notes empty ones', async () => {
     const projectDir = makeTempDir();
     const unrelatedCwd = makeTempDir();
 
@@ -308,20 +308,23 @@ describe('validate & simulate commands', () => {
     });
     expect(nonStrict.ok).toBe(true);
     expect(nonStrict.checkedFiles).toBe(2);
-    expect(nonStrict.warnings).toHaveLength(3);
-    expect(nonStrict.warnings.map((w) => w.code).sort()).toEqual([
-      'DOMAIN_DIR_EMPTY',
+    // An existing-but-empty directory is an informational note, not a warning.
+    expect(nonStrict.warnings.map((w) => w.code)).toEqual([
       'DOMAIN_DIR_MISSING',
       'DOMAIN_DIR_MISSING',
     ]);
+    expect(nonStrict.notes.map((n) => n.code)).toEqual(['DOMAIN_DIR_EMPTY']);
+    expect(nonStrict.notes[0]?.path).toBe('domain.ruleSetsDir');
 
     const strictResult = runValidateCommand({
       cwd: unrelatedCwd,
       configPath: relConfigPath,
       strict: true,
     });
+    // Strict still fails, but only because two configured directories are missing.
     expect(strictResult.ok).toBe(false);
-    expect(strictResult.warnings).toHaveLength(3);
+    expect(strictResult.warnings).toHaveLength(2);
+    expect(strictResult.notes).toHaveLength(1);
 
     const cliOut: string[] = [];
     const exitStrict = await runCli(['validate', '--config', relConfigPath, '--strict', '--json'], {
@@ -334,7 +337,160 @@ describe('validate & simulate commands', () => {
       warnings: Array<{ code: string }>;
     };
     expect(parsedStrict.ok).toBe(false);
-    expect(parsedStrict.warnings).toHaveLength(3);
+    expect(parsedStrict.warnings).toHaveLength(2);
+
+    // Text mode names the cause instead of the contradictory "Invalid: 2/2 passed".
+    const textOut: string[] = [];
+    const textErr: string[] = [];
+    const exitText = await runCli(['validate', '--config', relConfigPath, '--strict'], {
+      cwd: unrelatedCwd,
+      stdout: (chunk) => textOut.push(chunk),
+      stderr: (chunk) => textErr.push(chunk),
+    });
+    expect(exitText).toBe(1);
+    expect(textOut.join('')).toContain('Failed (strict): 2/2 files valid, 2 warnings');
+    expect(textOut.join('')).not.toContain('Invalid');
+    expect(textOut.join('')).not.toContain('passed');
+    expect(textErr.join('')).toContain('Warning [DOMAIN_DIR_MISSING] (domain.workflowsDir)');
+    expect(textErr.join('')).not.toContain('Warning [DOMAIN_DIR_EMPTY]');
+    expect(textOut.join('')).toContain('Note [DOMAIN_DIR_EMPTY] (domain.ruleSetsDir)');
+
+    // Once the missing directories exist (even empty), strict passes.
+    mkdirSync(path.join(projectDir, 'domain/workflows'), { recursive: true });
+    mkdirSync(path.join(projectDir, 'domain/screens'), { recursive: true });
+    const strictEmpty = runValidateCommand({
+      cwd: unrelatedCwd,
+      configPath: relConfigPath,
+      strict: true,
+    });
+    expect(strictEmpty.ok).toBe(true);
+    expect(strictEmpty.warnings).toEqual([]);
+    expect(strictEmpty.notes).toHaveLength(3);
+  });
+
+  it('passes kinetik validate --strict right after kinetik init and prints a truthful summary', async () => {
+    const dir = makeTempDir();
+    expect(await runCli(['init', '--name', 'fresh'], { cwd: dir, stdout: () => {} })).toBe(0);
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const exit = await runCli(['validate', '--strict'], {
+      cwd: dir,
+      stdout: (chunk) => out.push(chunk),
+      stderr: (chunk) => err.push(chunk),
+    });
+    expect(err.join('')).toBe('');
+    expect(exit).toBe(0);
+    expect(out.join('')).toContain('Valid: 1/1 files valid');
+    expect(out.join('')).not.toContain('warning');
+
+    // Non-strict runs with warnings stay valid but say so.
+    rmSync(path.join(dir, 'config/screens'), { recursive: true, force: true });
+    const warnOut: string[] = [];
+    const warnExit = await runCli(['validate'], {
+      cwd: dir,
+      stdout: (chunk) => warnOut.push(chunk),
+      stderr: () => {},
+    });
+    expect(warnExit).toBe(0);
+    expect(warnOut.join('')).toContain('Valid: 1/1 files valid, 1 warning');
+    expect(warnOut.join('')).not.toContain('1 warnings');
+
+    // Text mode prints each invalid file's issues, not only the count.
+    mkdirSync(path.join(dir, 'config/screens'), { recursive: true });
+    writeFileSync(
+      path.join(dir, 'config/screens/bad.json'),
+      JSON.stringify({
+        id: 'bad',
+        title: 'Bad',
+        target: 'desktop',
+        patterns: ['floating_action_button'],
+      }),
+    );
+    const badOut: string[] = [];
+    const badErr: string[] = [];
+    const badExit = await runCli(['validate'], {
+      cwd: dir,
+      stdout: (chunk) => badOut.push(chunk),
+      stderr: (chunk) => badErr.push(chunk),
+    });
+    expect(badExit).toBe(1);
+    expect(badOut.join('')).toContain('Invalid: 1/2 files valid');
+    expect(badErr.join('')).toContain('bad.json');
+    expect(badErr.join('')).toContain('[DISALLOWED_PATTERN] (patterns.0)');
+  });
+
+  it('rejects unknown Kinetik.* component names in screens with a did-you-mean suggestion', async () => {
+    const screen = {
+      id: 'home',
+      title: 'Home',
+      target: 'web',
+      patterns: ['responsive_breakpoints'],
+    };
+
+    const typo = validateDomainDocument('screen', { ...screen, components: ['Kinetik.Pagee'] });
+    expect(typo.valid).toBe(false);
+    expect(typo.issues).toEqual([
+      expect.objectContaining({ code: 'UNKNOWN_COMPONENT', path: 'components.0' }),
+    ]);
+    expect(typo.issues[0]?.message).toContain('"Kinetik.Pagee"');
+    expect(typo.issues[0]?.message).toContain('Did you mean "Kinetik.Page"?');
+
+    const prefixStyle = validateDomainDocument('screen', {
+      ...screen,
+      components: ['Kinetik.Page', 'KinetikDataGird', 'Kinetik.Zzzzzzzzzzzz'],
+    });
+    expect(prefixStyle.valid).toBe(false);
+    expect(prefixStyle.issues.map((i) => i.path)).toEqual(['components.1', 'components.2']);
+    expect(prefixStyle.issues[0]?.message).toContain('Did you mean "Kinetik.DataGrid"?');
+    expect(prefixStyle.issues[1]?.message).not.toContain('Did you mean');
+
+    // Built-ins in either spelling, taxonomy commerce components, and app-owned names pass.
+    const ok = validateDomainDocument('screen', {
+      ...screen,
+      components: [
+        'Kinetik.Page',
+        'Kinetik.DataGrid',
+        'Kinetik.Action',
+        'Kinetik.Sheet',
+        'Kinetik.StatusBanner',
+        'Kinetik.TargetProvider',
+        'KinetikTargetProvider',
+        'QuoteReceiptCard',
+        'MyAppHeader',
+        'acme.FancyMap',
+      ],
+    });
+    expect(ok).toEqual({ valid: true, kind: 'screen', issues: [] });
+
+    // Archetype issues and component issues are reported together.
+    const both = validateDomainDocument('screen', {
+      ...screen,
+      target: 'desktop',
+      patterns: ['floating_action_button'],
+      components: ['Kinetik.Pagee'],
+    });
+    expect(both.issues.map((i) => i.code).sort()).toEqual([
+      'DISALLOWED_PATTERN',
+      'UNKNOWN_COMPONENT',
+    ]);
+
+    const dir = makeTempDir();
+    writeFileSync(
+      path.join(dir, 'screen.json'),
+      JSON.stringify({ ...screen, components: ['Kinetik.Pagee'] }),
+    );
+    const err: string[] = [];
+    const exit = await runCli(
+      ['validate', '--file', 'screen.json', '--kind', 'screen', '--strict'],
+      {
+        cwd: dir,
+        stdout: () => {},
+        stderr: (chunk) => err.push(chunk),
+      },
+    );
+    expect(exit).toBe(1);
+    expect(err.join('')).toContain('[UNKNOWN_COMPONENT] (components.0)');
   });
 
   it('lists requiredCustomEffects on workflow validation and simulation, rejects missing params.name with MISSING_CUSTOM_EFFECT_NAME, and flags unknown handlers against registeredCustomEffects', () => {
@@ -776,7 +932,7 @@ describe('validate & simulate commands', () => {
     expect(missingCoords.issues.map((i) => i.path)).toContain('inputSchema.properties.destination');
   });
 
-  it('validates cart inputs with validateProductInputs across simulate, invariants, and regression', () => {
+  it('validates cart inputs with validateProductInputs across simulate, invariants, and regression', async () => {
     const badCart = {
       inputs: {
         origin: DOWNTOWN_PICKUP,
@@ -802,26 +958,142 @@ describe('validate & simulate commands', () => {
     expect(simRes.error?.message).toContain('INVALID_SERVICE_TIER');
     expect(simRes.error?.issues?.some((i) => i.code === 'INVALID_SERVICE_TIER')).toBe(true);
 
+    // A bad scenario no longer aborts the batch: it becomes that scenario's INVALID_SCENARIO
+    // violation and the remaining scenarios are still evaluated.
+    const goodCart = { ...badCart, inputs: { ...badCart.inputs, vehicleTier: 'standard' } };
+    const batch = [
+      { id: 'good-before', cart: goodCart, environment: env },
+      { id: 'bad-tier', cart: badCart, environment: env },
+      { id: 'bad-shape', cart: 'not-a-cart' },
+      { cart: goodCart, environment: env },
+      { id: 'good-after', cart: goodCart, environment: env },
+    ];
+
     const invRes = runInvariantsInProcess({
       product: metrorideStandardProduct,
       ruleSet: metrorideRuleSet,
-      scenarios: [{ id: 'bad-tier', cart: badCart, environment: env }],
+      scenarios: batch,
+      options: {
+        monotonicity: [
+          { lowerScenarioId: 'good-before', higherScenarioId: 'bad-tier' },
+          { lowerScenarioId: 'good-before', higherScenarioId: 'good-after' },
+          { lowerScenarioId: 'good-before', higherScenarioId: 'never-defined' },
+        ],
+      },
     });
     expect(invRes.ok).toBe(false);
-    expect(invRes.error?.message).toContain('INVALID_SERVICE_TIER');
-    expect(invRes.error?.issues?.some((i) => i.code === 'INVALID_SERVICE_TIER')).toBe(true);
+    expect(invRes.error).toBeUndefined();
+    expect(invRes.invariants?.ok).toBe(false);
+    expect(invRes.invariants?.scenariosEvaluated).toBe(2);
+    expect(invRes.invariants?.results.map((r) => r.scenarioId)).toEqual([
+      'good-before',
+      'good-after',
+    ]);
+    const invalid = invRes.invariants?.violations.filter((v) => v.code === 'INVALID_SCENARIO');
+    expect(invalid?.map((v) => v.scenarioId)).toEqual(['bad-tier', 'bad-shape', 'scenarios[3]']);
+    expect(invalid?.[0]?.message).toContain('INVALID_SERVICE_TIER');
+    expect(
+      (invalid?.[0]?.details?.issues as Array<{ code?: string }>).some(
+        (i) => i.code === 'INVALID_SERVICE_TIER',
+      ),
+    ).toBe(true);
+    expect(invalid?.[1]?.message).toContain('cart');
+    expect(invalid?.[2]?.message).toContain('id');
+    expect(invalid?.[2]?.details?.index).toBe(3);
+    // No duplicate MISSING_SCENARIO for a scenario already reported as invalid; a scenario
+    // that was never supplied is still MISSING_SCENARIO.
+    const missing = invRes.invariants?.violations.filter((v) => v.code === 'MISSING_SCENARIO');
+    expect(missing?.map((v) => v.scenarioId)).toEqual(['never-defined']);
 
     const regRes = runRegressionInProcess(
       {
         product: metrorideStandardProduct,
         ruleSet: metrorideRuleSet,
-        scenarios: [{ id: 'bad-tier', cart: badCart, environment: env }],
+        scenarios: batch,
       },
       metrorideRuleSet,
     );
     expect(regRes.ok).toBe(false);
-    expect(regRes.error?.message).toContain('INVALID_SERVICE_TIER');
-    expect(regRes.error?.issues?.some((i) => i.code === 'INVALID_SERVICE_TIER')).toBe(true);
+    expect(regRes.error).toBeUndefined();
+    expect(regRes.regression?.ok).toBe(false);
+    expect(regRes.regression?.scenariosEvaluated).toBe(2);
+    expect(regRes.regression?.diffs.map((d) => d.scenarioId)).toEqual([
+      'good-before',
+      'good-after',
+    ]);
+    expect(regRes.regression?.diffs.every((d) => !d.violated)).toBe(true);
+    expect(regRes.regression?.invalidScenarios?.map((s) => s.scenarioId)).toEqual([
+      'bad-tier',
+      'bad-shape',
+      'scenarios[3]',
+    ]);
+    expect(regRes.regression?.invalidScenarios?.[0]?.message).toContain('INVALID_SERVICE_TIER');
+
+    // A structurally wrong top-level input still fails as a whole.
+    const notArray = runInvariantsInProcess({
+      product: metrorideStandardProduct,
+      ruleSet: metrorideRuleSet,
+      scenarios: 'nope',
+    });
+    expect(notArray.ok).toBe(false);
+    expect(notArray.invariants).toBeUndefined();
+    expect(notArray.error?.message).toBeTruthy();
+
+    // Text mode names each invalid scenario on stderr.
+    const dir = makeTempDir();
+    writeFileSync(
+      path.join(dir, 'inv.json'),
+      JSON.stringify({
+        product: metrorideStandardProduct,
+        ruleSet: metrorideRuleSet,
+        scenarios: batch,
+      }),
+    );
+    const err: string[] = [];
+    const exit = await runCli(['simulate', '--input', 'inv.json', '--invariants'], {
+      cwd: dir,
+      stdout: () => {},
+      stderr: (chunk) => err.push(chunk),
+    });
+    expect(exit).toBe(1);
+    expect(err.join('')).toContain('[INVALID_SCENARIO] bad-tier');
+    expect(err.join('')).toContain('[INVALID_SCENARIO] scenarios[3]');
+  });
+
+  it('warns with OPERATOR_METRICS_PAYLOAD_KEYS when allowOperatorMetrics is on and the payload declares none of the metric keys', () => {
+    const build = (properties: Record<string, unknown>) => ({
+      ...SAMPLE_WORKFLOW,
+      states: {
+        Pay: {
+          ...SAMPLE_WORKFLOW.states.Pay,
+          transitions: [
+            {
+              event: 'SUBMIT_PAYMENT',
+              target: 'Receipt',
+              allowedActors: ['operator'],
+              payloadSchema: { type: 'object', properties },
+              effects: [
+                { type: 'RECALCULATE_FINAL_QUOTE', params: { allowOperatorMetrics: true } },
+              ],
+            },
+          ],
+        },
+        Receipt: SAMPLE_WORKFLOW.states.Receipt,
+      },
+    });
+
+    const wrong = validateDomainDocument('workflow', build({ distanceMiles: { type: 'number' } }));
+    expect(wrong.valid).toBe(true);
+    expect(wrong.warnings?.map((warning) => warning.code)).toEqual([
+      'OPERATOR_METRICS_PAYLOAD_KEYS',
+    ]);
+
+    const right = validateDomainDocument(
+      'workflow',
+      build({ actualDistanceMiles: { type: 'number' } }),
+    );
+    expect(right.valid).toBe(true);
+    expect(right.warnings).toBeUndefined();
   });
 
   it('rejects invalid built-in effect params and unknown referenceState while keeping open effects unrestricted', async () => {

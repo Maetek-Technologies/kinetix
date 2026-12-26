@@ -615,4 +615,56 @@ describe('RECALCULATE_FINAL_QUOTE metric preservation, dual-mode metering, eligi
     expect(recovered.status).toBe(200);
     expect(recovered.body.data?.session?.currentState).toBe('Cancelled');
   });
+
+  it('127: reports whether operator metrics were applied in the RECALCULATE_FINAL_QUOTE result', async () => {
+    type Executed = { type: string; status: string; details?: Record<string, unknown> };
+    const recalcDetails = (reply: TestReply) =>
+      (reply.body.data as unknown as { effectsExecuted: Executed[] }).effectsExecuted.find(
+        (entry) => entry.type === 'RECALCULATE_FINAL_QUOTE',
+      )?.details;
+
+    // The documented names are applied and reported.
+    const named = await createHarness();
+    const first = await named.createQuotedSession();
+    await named.req('driver', 'POST', `/v1/checkout/sessions/${first.sessionId}/events`, {
+      event: 'CLAIM',
+    });
+    const applied = await named.req(
+      'driver',
+      'POST',
+      `/v1/checkout/sessions/${first.sessionId}/events`,
+      {
+        event: 'COMPLETE_TRIP',
+        payload: { actualDistanceMiles: 12, actualMetrics: { durationMinutes: 30 } },
+      },
+    );
+    expect(applied.status).toBe(200);
+    expect(applied.body.data?.session?.context.finalMetrics).toMatchObject({
+      distanceMiles: 12,
+      durationMinutes: 30,
+    });
+    expect(recalcDetails(applied)).toMatchObject({
+      operatorMetricsApplied: true,
+      operatorMetricsKeys: ['actualDistanceMiles', 'actualMetrics'],
+    });
+
+    // Any other name is ignored: the estimate is charged, and the result now says so.
+    const guessed = await createHarness();
+    const second = await guessed.createQuotedSession();
+    await guessed.req('driver', 'POST', `/v1/checkout/sessions/${second.sessionId}/events`, {
+      event: 'CLAIM',
+    });
+    const ignored = await guessed.req(
+      'driver',
+      'POST',
+      `/v1/checkout/sessions/${second.sessionId}/events`,
+      { event: 'COMPLETE_TRIP', payload: { distanceMiles: 12, durationMinutes: 30 } },
+    );
+    expect(ignored.status).toBe(200);
+    expect(ignored.body.data?.session?.context.finalTotalMinor).toBe(second.quotedTotalMinor);
+    expect(recalcDetails(ignored)).toMatchObject({
+      operatorMetricsApplied: false,
+      operatorMetricsKeys: [],
+    });
+  });
 });

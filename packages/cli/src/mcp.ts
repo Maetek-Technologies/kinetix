@@ -9,15 +9,12 @@ import {
   KINETIK_W3C_TOKENS,
   flattenTokens,
 } from '@maetek/kinetik-tokens';
-import {
-  LAYOUT_ARCHETYPE_RULES,
-  REFERENCE_SCREEN_ARCHETYPES,
-  safeValidateScreenArchetype,
-} from '@maetek/kinetik-ui/archetypes';
+import { LAYOUT_ARCHETYPE_RULES, REFERENCE_SCREEN_ARCHETYPES } from '@maetek/kinetik-ui/archetypes';
 import { z } from 'zod';
 import { runReplayInProcess } from './commands/replay';
 import { runInvariantsInProcess, runSimulateInProcess } from './commands/simulate';
 import { type ValidationKind, validateDomainDocument } from './commands/validate';
+import { validateScreenDocument } from './screen-components';
 import { KINETIK_UI_TAXONOMY } from './taxonomy';
 import { CLI_VERSION } from './version';
 
@@ -300,7 +297,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'kinetik_check_rule_invariants',
     description:
-      'Checks deterministic pricing invariants (non-negative totals, line-item sum equality, expected eligibility, min/max bounds, and monotonicity) across a batch of scenarios. Supports `productPath`, `ruleSetPath`, and `scenariosPath`. Omits full traces and lineItems on passing scenarios by default unless `includeTraces: true` / `includeLineItems: true`.',
+      'Checks deterministic pricing invariants (non-negative totals, line-item sum equality, expected eligibility, min/max bounds, and monotonicity) across a batch of scenarios. A scenario that fails validation is reported as an `INVALID_SCENARIO` violation (overall `ok: false`) while the remaining scenarios are still evaluated. Supports `productPath`, `ruleSetPath`, and `scenariosPath`. Omits full traces and lineItems on passing scenarios by default unless `includeTraces: true` / `includeLineItems: true`.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -525,7 +522,8 @@ const CheckRuleInvariantsArgsSchema = z.object({
   productPath: z.string().min(1).optional(),
   ruleSet: z.record(z.string(), z.unknown()).optional(),
   ruleSetPath: z.string().min(1).optional(),
-  scenarios: z.array(z.record(z.string(), z.unknown())).optional(),
+  // Items are validated one by one downstream so a bad scenario is reported, not fatal.
+  scenarios: z.array(z.unknown()).optional(),
   scenariosPath: z.string().min(1).optional(),
   options: z.record(z.string(), z.unknown()).optional(),
   includeTraces: z.boolean().optional(),
@@ -643,13 +641,17 @@ function requireObjectRecord(value: unknown, label: string): Record<string, unkn
   return value;
 }
 
-function requireScenarioArray(value: unknown): Record<string, unknown>[] {
+/**
+ * Only the container is checked here: it must be an array. Each item is validated on its own
+ * by `runInvariantsInProcess`, which reports a bad one as an `INVALID_SCENARIO` violation.
+ */
+function requireScenarioArray(value: unknown): unknown[] {
   const candidate =
     isPlainRecord(value) && Array.isArray(value.scenarios) ? value.scenarios : value;
-  if (!Array.isArray(candidate) || !candidate.every((item) => isPlainRecord(item))) {
+  if (!Array.isArray(candidate)) {
     throw new Error('Expected "scenarios" to be an array of scenario objects');
   }
-  return candidate;
+  return candidate as unknown[];
 }
 
 function omitQuoteTrace(quote: QuoteResult): Omit<QuoteResult, 'trace'> {
@@ -730,7 +732,7 @@ function callDesignTimeTool(
           loadJsonOrPath(parsed.data.screen, parsed.data.screenPath, 'screen', cwd),
           'screen',
         );
-        const result = safeValidateScreenArchetype(screen);
+        const result = validateScreenDocument(screen);
         return toolTextResult(result, !result.valid);
       }
       case 'kinetik_validate_domain': {

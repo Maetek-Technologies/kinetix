@@ -301,6 +301,8 @@ export function useCheckoutSession(
           setLatestTelemetry(event);
         } else if (
           event.type === 'session.transitioned' ||
+          // A back-office tag changed `session.metadata` and the revision; read both again.
+          event.type === 'session.metadata_updated' ||
           (event.type === 'payment.updated' &&
             (event.data.status === 'requires_action' || event.data.status === 'failed'))
         ) {

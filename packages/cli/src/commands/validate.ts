@@ -3,18 +3,19 @@ import path from 'node:path';
 import {
   type CheckoutWorkflow,
   type WorkflowEffect,
+  findOperatorMetricsPayloadWarnings,
   safeValidateProduct,
   safeValidateRuleSet,
   safeValidateWorkflow,
   validateWorkflowGraph,
 } from '@maetek/kinetik-core';
-import { safeValidateScreenArchetype } from '@maetek/kinetik-ui/archetypes';
 import {
   KINETIK_CONFIG_FILENAME,
   type KinetikConfig,
   KinetikConfigSchema,
   loadKinetikConfig,
 } from '../config';
+import { validateScreenDocument } from '../screen-components';
 
 export type ValidationKind = 'config' | 'product' | 'ruleset' | 'workflow' | 'screen';
 
@@ -28,6 +29,8 @@ export interface DocumentValidationResult {
   valid: boolean;
   kind: ValidationKind;
   issues: StructuredIssue[];
+  /** Problems that leave the document valid but fail `--strict` (e.g. `OPERATOR_METRICS_PAYLOAD_KEYS`). */
+  warnings?: StructuredIssue[];
   requiredCustomEffects?: string[];
 }
 
@@ -51,7 +54,10 @@ export interface ValidateCommandResult {
   validCount: number;
   invalidCount: number;
   results: FileValidationResult[];
+  /** Problems that do not invalidate a file but fail `--strict` (e.g. `DOMAIN_DIR_MISSING`). */
   warnings: StructuredIssue[];
+  /** Informational notes that never affect `ok`, even under `--strict` (e.g. `DOMAIN_DIR_EMPTY`). */
+  notes: StructuredIssue[];
 }
 
 export interface CustomEffectCollectionResult {
@@ -202,15 +208,24 @@ export function validateDomainDocument(
       ...customEffects.issues,
     ];
 
+    const workflowWarnings: StructuredIssue[] = findOperatorMetricsPayloadWarnings(parsed.data).map(
+      (warning) => ({
+        code: warning.code,
+        path: warning.path || '$',
+        message: warning.message,
+      }),
+    );
+
     return {
       valid: issues.length === 0,
       kind,
       issues,
+      ...(workflowWarnings.length > 0 ? { warnings: workflowWarnings } : {}),
       requiredCustomEffects: customEffects.requiredCustomEffects,
     };
   }
 
-  const screenResult = safeValidateScreenArchetype(raw);
+  const screenResult = validateScreenDocument(raw);
   if (screenResult.valid) {
     return { valid: true, kind, issues: [] };
   }
@@ -271,6 +286,7 @@ export function runValidateCommand(options: ValidateCommandOptions): ValidateCom
   const cwd = path.resolve(options.cwd);
   const results: FileValidationResult[] = [];
   const warnings: StructuredIssue[] = [];
+  const notes: StructuredIssue[] = [];
   const domainOptions =
     options.registeredCustomEffects !== undefined
       ? { registeredCustomEffects: options.registeredCustomEffects }
@@ -327,7 +343,8 @@ export function runValidateCommand(options: ValidateCommandOptions): ValidateCom
         }
         const files = collectJsonFiles(resolvedDir);
         if (files.length === 0) {
-          warnings.push({
+          // An existing but empty directory is the normal state right after `kinetik init`.
+          notes.push({
             code: 'DOMAIN_DIR_EMPTY',
             path: `domain.${spec.key}`,
             message: `Configured ${spec.kind} directory "${resolvedDir}" contains 0 .json files.`,
@@ -338,6 +355,12 @@ export function runValidateCommand(options: ValidateCommandOptions): ValidateCom
           results.push(validateJsonFile(file, spec.kind, domainOptions));
         }
       }
+    }
+  }
+
+  for (const item of results) {
+    for (const warning of item.warnings ?? []) {
+      warnings.push({ ...warning, path: `${item.file}#${warning.path}` });
     }
   }
 
@@ -353,5 +376,6 @@ export function runValidateCommand(options: ValidateCommandOptions): ValidateCom
     invalidCount,
     results,
     warnings,
+    notes,
   };
 }

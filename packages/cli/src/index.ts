@@ -13,6 +13,7 @@ export {
 } from './commands/init';
 export {
   type ChaosSimulationResult,
+  type ChaosSimulationStage,
   ChaosSimulationInputSchema,
   runChaosSimulation,
 } from './commands/chaos';
@@ -85,4 +86,10 @@ export {
   startMcpStdioServer,
 } from './mcp';
 export { type CliIo, runCli } from './runner';
+export {
+  type ScreenValidationIssue,
+  type ScreenValidationResult,
+  findUnknownKinetikComponents,
+  validateScreenDocument,
+} from './screen-components';
 export { type ComponentTaxonomyEntry, KINETIK_UI_TAXONOMY } from './taxonomy';

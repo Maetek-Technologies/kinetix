@@ -206,6 +206,9 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         writeJson(stdout, result);
       } else if (result.ok) {
         stdout(`${renderAnsiBadge('agent', 'Initialized')} ${result.configPath}\n`);
+        for (const dir of result.createdDirs) {
+          stdout(`Created ${path.relative(cwd, dir) || dir}/\n`);
+        }
       } else {
         stderr(`${result.error.message}\n`);
       }
@@ -282,11 +285,30 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
       if (jsonMode) {
         writeJson(stdout, result);
       } else {
+        // `ok: false` with every file valid can only mean --strict rejected the warnings.
+        const failedStrict = !result.ok && result.invalidCount === 0;
+        const label = result.ok ? 'Valid' : failedStrict ? 'Failed (strict)' : 'Invalid';
+        const warningCount = result.warnings.length;
+        const warningSuffix =
+          warningCount > 0 ? `, ${warningCount} warning${warningCount === 1 ? '' : 's'}` : '';
         stdout(
-          `${renderAnsiBadge('agent', result.ok ? 'Valid' : 'Invalid')}: ${result.validCount}/${result.checkedFiles} passed\n`,
+          `${renderAnsiBadge('agent', label)}: ${result.validCount}/${result.checkedFiles} files valid${warningSuffix}\n`,
         );
+        for (const fileResult of result.results) {
+          if (fileResult.valid) {
+            continue;
+          }
+          const displayPath = path.relative(cwd, fileResult.file) || fileResult.file;
+          stderr(`Invalid ${fileResult.kind} ${displayPath}:\n`);
+          for (const issue of fileResult.issues) {
+            stderr(`  [${issue.code}] (${issue.path}): ${issue.message}\n`);
+          }
+        }
         for (const warning of result.warnings) {
           stderr(`Warning [${warning.code}] (${warning.path}): ${warning.message}\n`);
+        }
+        for (const note of result.notes) {
+          stdout(`Note [${note.code}] (${note.path}): ${note.message}\n`);
         }
       }
       return result.ok ? 0 : 1;
@@ -315,9 +337,35 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         if (jsonMode) {
           writeJson(stdout, result);
         } else {
-          stdout(
-            `${renderAnsiBadge('agent', result.ok ? 'Chaos passed' : 'Chaos failed')} retries=${result.retriesPerformed} singleCharge=${result.invariants.singleChargePreserved}\n`,
-          );
+          if (result.stage === 'input') {
+            // Nothing ran, so there is no retry count or single-charge verdict to report.
+            stdout(`${renderAnsiBadge('agent', 'Chaos not run')}: invalid input\n`);
+          } else if (result.invariants.evaluated) {
+            stdout(
+              `${renderAnsiBadge('agent', result.ok ? 'Chaos passed' : 'Chaos failed')} retries=${result.retriesPerformed} singleCharge=${result.invariants.singleChargePreserved}\n`,
+            );
+          } else {
+            stdout(
+              `${renderAnsiBadge('agent', 'Chaos failed')} stage=${result.stage} retries=${result.retriesPerformed}\n`,
+            );
+          }
+          if (result.error) {
+            const subject = result.error.event
+              ? `Event "${result.error.event}" failed`
+              : result.stage === 'input'
+                ? undefined
+                : `Chaos ${result.stage} step failed`;
+            const code = result.error.code ? ` [${result.error.code}]` : '';
+            stderr(
+              subject
+                ? `${subject}${code}: ${result.error.message}\n`
+                : `${result.error.message}\n`,
+            );
+          } else if (!result.ok) {
+            for (const detail of result.invariants.details) {
+              stderr(`${detail}\n`);
+            }
+          }
         }
         return result.ok ? 0 : 1;
       }
@@ -343,6 +391,29 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
         stdout(
           `${renderAnsiBadge('agent', 'Simulated')} eligible=${result.quote.eligible} totalMinor=${result.quote.totalMinor}\n`,
         );
+      } else if (result.invariants || result.regression) {
+        // The batch ran; say which scenarios failed instead of a bare "Simulation failed".
+        if (result.invariants) {
+          stderr(
+            `Invariants failed: ${result.invariants.violations.length} violation(s) across ${result.invariants.scenariosEvaluated} evaluated scenario(s)\n`,
+          );
+          for (const violation of result.invariants.violations) {
+            stderr(`  [${violation.code}] ${violation.scenarioId}: ${violation.message}\n`);
+          }
+        }
+        if (result.regression) {
+          stderr(
+            `Regression failed: ${result.regression.violationCount} violation(s) across ${result.regression.scenariosEvaluated} evaluated scenario(s)\n`,
+          );
+          for (const diff of result.regression.diffs) {
+            if (diff.violated) {
+              stderr(`  ${diff.scenarioId}: ${diff.reasons.join('; ')}\n`);
+            }
+          }
+          for (const invalid of result.regression.invalidScenarios ?? []) {
+            stderr(`  [INVALID_SCENARIO] ${invalid.scenarioId}: ${invalid.message}\n`);
+          }
+        }
       } else {
         stderr(
           `${result.error?.message ?? result.workflowRun?.error?.message ?? 'Simulation failed'}\n`,

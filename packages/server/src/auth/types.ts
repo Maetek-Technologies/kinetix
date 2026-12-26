@@ -13,6 +13,8 @@ export interface VerifiedIdentity {
   phone?: string;
   locale?: string;
   metadata?: Record<string, unknown>;
+  /** ISO-8601 instant after which the verifier stops accepting this credential. */
+  expiresAt?: string;
 }
 
 export interface IdentityProviderVerifier {

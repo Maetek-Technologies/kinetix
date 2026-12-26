@@ -12,6 +12,8 @@ Responsive desktop & mobile Tauri v2 client built with React 19, Vite 6, `@maete
 - **Customer Profile & Saved Places:** Powered by `useCustomer()`, displaying profile info, loyalty tier, linked IdP badges, one-click saved address pins, and `Save Current Pickup` persistence via `PATCH /v1/customers/me`.
 - **Trip History & Receipt Deltas:** Powered by `useCheckoutSessions({ limit: 10 })`, letting riders reopen active, completed, or `Refunded` trips with **Initial Quote vs. Final Captured** deltas, tip and refund totals (in history), and cancellation fee summaries.
 
+> **Local server and CORS:** `pnpm --filter @maetek/kinetik-example-rideshare start` (non-production) allows this app's dev origin (`http://localhost:1420`) by default. If you set `CORS_ORIGINS` on the server, serve the app from another host/port, or run the server with `NODE_ENV=production`, add the app's origin to `CORS_ORIGINS` or every request fails with "Failed to fetch".
+
 ## Commands
 
 ```bash

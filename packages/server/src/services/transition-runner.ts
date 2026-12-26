@@ -77,13 +77,28 @@ export interface TransitionRunResult {
 
 /** Another request changed the session, so this one no longer holds the claim. */
 class SessionConflictError extends HttpError {
-  constructor(sessionId: string) {
+  /**
+   * True when the very first write of a new transition lost the compare-and-swap: nothing was
+   * journaled, no effect ran and no idempotency key was derived.
+   */
+  readonly atClaim: boolean;
+
+  constructor(sessionId: string, atClaim = false) {
     super(
       409,
       'SESSION_CONFLICT',
       `Checkout session "${sessionId}" was changed by another request; reload it and try again`,
     );
+    this.atClaim = atClaim;
   }
+}
+
+/**
+ * Whether `start()` failed before it journaled anything, so that the caller may re-read the
+ * session and start again. Conflicts while effects run or at commit are never claim-time.
+ */
+export function isClaimTimeSessionConflict(error: unknown): boolean {
+  return error instanceof SessionConflictError && error.atClaim;
 }
 
 /** The session as clients and effect handlers may see it, without the internal journal. */
@@ -133,6 +148,7 @@ const PAYMENT_LEDGER_CONTEXT_KEYS = [
   'capturedAmountMinor',
   'refundedAmountMinor',
   'cancellationFeeMinor',
+  'cancellationFeeBasis',
   'paymentShortfallMinor',
   'currency',
   'paymentIntents',
@@ -217,7 +233,7 @@ export class TransitionRunner {
 
     if (transition.effects.length === 0) {
       const session = { ...applyOutcome(base, sanitizedOutcome), revision };
-      await this.write(tenantId, session, expectedRevision);
+      await this.write(tenantId, session, expectedRevision, undefined, true);
       return { session, effectsExecuted: [] };
     }
 
@@ -266,7 +282,7 @@ export class TransitionRunner {
       },
     };
     try {
-      await this.write(tenantId, claimed, expectedRevision, operatorClaim);
+      await this.write(tenantId, claimed, expectedRevision, operatorClaim, true);
     } catch (error) {
       const blocksReassignConflict = transition.effects.some(
         (effect) =>
@@ -654,6 +670,7 @@ export class TransitionRunner {
     session: CheckoutSession,
     expectedRevision: number | null,
     operatorClaim?: CompareAndSaveSessionOptions['operatorClaim'],
+    atClaim = false,
   ): Promise<void> {
     const saved = operatorClaim
       ? await this.config.storage.compareAndSaveSession(tenantId, session, expectedRevision, {
@@ -661,7 +678,7 @@ export class TransitionRunner {
         })
       : await this.config.storage.compareAndSaveSession(tenantId, session, expectedRevision);
     if (!saved) {
-      throw new SessionConflictError(session.id);
+      throw new SessionConflictError(session.id, atClaim);
     }
   }
 

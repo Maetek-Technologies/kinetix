@@ -33,6 +33,14 @@ export interface KinetikAuthContext {
     subject: string;
   };
   metadata?: Record<string, unknown>;
+  /**
+   * ISO-8601 instant after which this credential is no longer accepted. When set, SSE streams
+   * opened with it send a final `stream.auth_expired` frame and close at that instant, so the
+   * client reconnects with a fresh credential. The JWKS verifier sets it to the token's `exp`
+   * plus its `clockToleranceSeconds`, the same instant at which it starts refusing requests.
+   * Unparsable values are ignored.
+   */
+  expiresAt?: string;
 }
 
 export interface KinetikAuthConfig {
@@ -135,6 +143,16 @@ export interface SessionAuthorizationRequest {
   auth: KinetikAuthContext;
   session: CheckoutSession;
   action: SessionAction;
+  /**
+   * The workflow event being dispatched. Only set for `action: 'event'` on
+   * `POST /v1/checkout/sessions/:sessionId/events` (not on `payment/confirm`).
+   */
+  event?: string;
+  /**
+   * The caller-supplied event payload, exactly as sent and not yet validated against the
+   * transition's `payloadSchema`. Only set together with `event`.
+   */
+  payload?: Record<string, unknown>;
 }
 
 export interface KinetikCorsConfig {
@@ -148,6 +166,14 @@ export interface KinetikCorsConfig {
 
 export interface KinetikPublicEstimatesConfig {
   /** Fallback tenant ID when neither `X-Kinetik-Tenant` nor `body.tenantId` is supplied. */
+  defaultTenantId?: string;
+}
+
+export interface KinetikPublicCatalogConfig {
+  /**
+   * Fallback tenant ID when neither `X-Kinetik-Tenant` nor `?tenantId=` is supplied. Falls back
+   * to `publicEstimates.defaultTenantId` when omitted.
+   */
   defaultTenantId?: string;
 }
 
@@ -177,6 +203,14 @@ export interface KinetikServerConfig {
    * Default: `true`.
    */
   publicEstimates?: boolean | KinetikPublicEstimatesConfig;
+  /**
+   * Lets callers without credentials read a reduced product at
+   * `GET /v1/catalog/products/:slug`: only what a visitor needs to render the configurator and
+   * request an estimate (no workflow, inventory, pricing/workflow references, fulfillment config
+   * or audit metadata). The tenant is resolved like the public estimate's. Requests that carry an
+   * `Authorization` header are authenticated as usual and get the full response. Default: `false`.
+   */
+  publicCatalog?: boolean | KinetikPublicCatalogConfig;
   now?: () => string;
   generateId?: (prefix: string) => string;
   defaultQuoteTtlSeconds?: number;
@@ -238,6 +272,21 @@ export interface KinetikServerConfig {
    * `session.unavailable` notices).
    */
   authorizeSession?: (request: SessionAuthorizationRequest) => Promise<boolean> | boolean;
+  /**
+   * Re-checks the credential an open SSE stream was opened with, every
+   * `streamAuthRecheckSeconds`. Returning `false` (or throwing) sends a final
+   * `stream.auth_expired` frame with `reason: 'revoked'` and closes the stream. Use it to end
+   * streams of users who signed out or lost a role. No timer runs unless both options are set.
+   */
+  revalidateStreamAuth?: (auth: KinetikAuthContext) => boolean | Promise<boolean>;
+  /** Interval in seconds between `revalidateStreamAuth` calls per open stream. Must be positive. */
+  streamAuthRecheckSeconds?: number;
+  /**
+   * Upper bound in milliseconds for `storage.checkHealth()` behind `GET /v1/health` and
+   * `server.checkHealth()`. When it elapses the check answers `503 STORAGE_UNHEALTHY` instead of
+   * hanging with the database. Pass `0` to wait indefinitely. Default: `2000`.
+   */
+  healthCheckTimeoutMs?: number;
   /**
    * How long an interrupted transition stays locked before it can be resumed. Set it above your
    * payment provider's request timeout. Default: 120.

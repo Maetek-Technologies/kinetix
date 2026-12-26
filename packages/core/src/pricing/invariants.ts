@@ -22,10 +22,27 @@ export interface MonotonicityCheck {
   label?: string;
 }
 
+/**
+ * A scenario the caller could not parse or validate (bad cart shape, inputs the product
+ * rejects, missing id). It is reported in the batch result instead of aborting the batch.
+ */
+export interface InvalidRuleScenario {
+  /** The scenario's `id`, or a positional label such as `scenarios[3]` when it has none. */
+  scenarioId: string;
+  message: string;
+  details?: Record<string, unknown>;
+}
+
 export interface RuleInvariantOptions {
   requireNonNegativeTotals?: boolean;
   requireLineItemSumMatch?: boolean;
   monotonicity?: MonotonicityCheck[];
+  /**
+   * Scenarios rejected before evaluation. Each becomes an `INVALID_SCENARIO` violation
+   * (so the report is `ok: false`), and monotonicity checks that reference one are skipped
+   * rather than reported a second time as `MISSING_SCENARIO`.
+   */
+  invalidScenarios?: InvalidRuleScenario[];
 }
 
 export interface RuleInvariantViolation {
@@ -35,7 +52,8 @@ export interface RuleInvariantViolation {
     | 'LINE_ITEM_SUM_MISMATCH'
     | 'OUT_OF_RANGE'
     | 'MONOTONICITY_VIOLATION'
-    | 'MISSING_SCENARIO';
+    | 'MISSING_SCENARIO'
+    | 'INVALID_SCENARIO';
   scenarioId: string;
   message: string;
   details?: Record<string, unknown>;
@@ -59,6 +77,8 @@ export interface RuleRegressionOptions {
   maxDeltaMinor?: number;
   maxDeltaPercent?: number;
   allowEligibilityChanges?: boolean;
+  /** Scenarios rejected before evaluation; any entry makes the report `ok: false`. */
+  invalidScenarios?: InvalidRuleScenario[];
 }
 
 export interface RuleRegressionDiff {
@@ -77,10 +97,14 @@ export interface RuleRegressionReport {
   ok: boolean;
   baselineRuleSet: { id: string; version: number };
   candidateRuleSet: { id: string; version: number };
+  /** Number of scenarios actually priced (invalid scenarios are not counted). */
   scenariosEvaluated: number;
   changedCount: number;
+  /** Diffs that violated a threshold plus any `invalidScenarios`. */
   violationCount: number;
   diffs: RuleRegressionDiff[];
+  /** Present only when at least one scenario was rejected before evaluation. */
+  invalidScenarios?: InvalidRuleScenario[];
 }
 
 const DEFAULT_ENV: EnvironmentContext = { timestamp: '2026-01-01T12:00:00.000Z' };
@@ -100,6 +124,17 @@ export function checkRuleInvariants(
   const violations: RuleInvariantViolation[] = [];
   const results: RuleInvariantReport['results'] = [];
   const byId = new Map<string, QuoteResult>();
+  const invalidIds = new Set<string>();
+
+  for (const invalid of options.invalidScenarios ?? []) {
+    invalidIds.add(invalid.scenarioId);
+    violations.push({
+      code: 'INVALID_SCENARIO',
+      scenarioId: invalid.scenarioId,
+      message: invalid.message,
+      ...(invalid.details !== undefined ? { details: invalid.details } : {}),
+    });
+  }
 
   for (const scenario of scenarios) {
     const result = evaluatePricing(
@@ -176,6 +211,13 @@ export function checkRuleInvariants(
   for (const check of options.monotonicity ?? []) {
     const lower = byId.get(check.lowerScenarioId);
     const higher = byId.get(check.higherScenarioId);
+    if (
+      (!lower && invalidIds.has(check.lowerScenarioId)) ||
+      (!higher && invalidIds.has(check.higherScenarioId))
+    ) {
+      // Already reported as INVALID_SCENARIO; the comparison cannot be made.
+      continue;
+    }
     if (!lower || !higher) {
       violations.push({
         code: 'MISSING_SCENARIO',
@@ -282,6 +324,9 @@ export function compareRuleSetRegression(
     });
   }
 
+  const invalidScenarios = options.invalidScenarios ?? [];
+  violationCount += invalidScenarios.length;
+
   return {
     ok: violationCount === 0,
     baselineRuleSet: { id: baselineRuleSet.id, version: baselineRuleSet.version },
@@ -290,5 +335,6 @@ export function compareRuleSetRegression(
     changedCount,
     violationCount,
     diffs,
+    ...(invalidScenarios.length > 0 ? { invalidScenarios } : {}),
   };
 }

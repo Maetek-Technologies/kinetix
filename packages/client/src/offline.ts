@@ -198,20 +198,9 @@ export async function flushOfflineQueue(
   const flushedCommands: QueuedOperatorCommand[] = [];
   const dropped: DroppedOfflineCommand[] = [];
   const droppedSessions = new Map<string, { code: string; message: string }>();
-  const deferredSessions = new Set<string>();
-  let deferredError: string | undefined;
   let flushed = 0;
 
-  for (let i = 0; i < pending.length; i += 1) {
-    const command = pending[i];
-    if (!command) {
-      continue;
-    }
-
-    if (deferredSessions.has(command.sessionId)) {
-      continue;
-    }
-
+  for (const command of pending) {
     const sessionDropReason = droppedSessions.get(command.sessionId);
     if (sessionDropReason) {
       await queue.ack(command.idempotencyKey);
@@ -260,19 +249,12 @@ export async function flushOfflineQueue(
       const message = err instanceof Error ? err.message : String(err);
 
       if (isWaitNotElapsedError(err)) {
-        const hasLaterTransition = pending
-          .slice(i + 1)
-          .some((later) => later.sessionId === command.sessionId && later.kind === 'transition');
-        if (hasLaterTransition) {
-          await queue.ack(command.idempotencyKey);
-          dropped.push({ command, code: err.code, message });
-          continue;
-        }
-        if (typeof queue.recordAttempt === 'function') {
-          await queue.recordAttempt(command.idempotencyKey, message);
-        }
-        deferredSessions.add(command.sessionId);
-        deferredError ??= message;
+        // A refused no-show is never retried automatically: re-sending it on a
+        // later sync would fire it minutes after the operator was told "no" and
+        // charge a customer who has since turned up. Drop this one step and
+        // report it; later transitions and telemetry of the session still flow.
+        await queue.ack(command.idempotencyKey);
+        dropped.push({ command, code: err.code, message });
         continue;
       }
 
@@ -307,6 +289,5 @@ export async function flushOfflineQueue(
     flushedCommands,
     remaining: (await queue.list()).length,
     dropped,
-    ...(deferredError !== undefined ? { error: deferredError } : {}),
   };
 }

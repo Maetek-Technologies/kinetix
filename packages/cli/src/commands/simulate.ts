@@ -10,6 +10,7 @@ import {
   type MonotonicityCheck,
   type Product,
   type QuoteResult,
+  type RuleInvariantOptions,
   type RuleInvariantReport,
   type RuleInvariantScenario,
   type RuleRegressionReport,
@@ -445,20 +446,21 @@ export function runSimulateInProcess(input: unknown): SimulateResult {
   }
 }
 
+const InvariantScenarioSchema = z.object({
+  id: z.string().min(1),
+  description: z.string().optional(),
+  cart: z.record(z.string(), z.unknown()),
+  environment: z.record(z.string(), z.unknown()).optional(),
+  expectEligible: z.boolean().optional(),
+  minTotalMinor: z.number().int().optional(),
+  maxTotalMinor: z.number().int().optional(),
+});
+
 const InvariantInputSchema = z.object({
   product: z.unknown(),
   ruleSet: z.unknown(),
-  scenarios: z.array(
-    z.object({
-      id: z.string().min(1),
-      description: z.string().optional(),
-      cart: z.record(z.string(), z.unknown()),
-      environment: z.record(z.string(), z.unknown()).optional(),
-      expectEligible: z.boolean().optional(),
-      minTotalMinor: z.number().int().optional(),
-      maxTotalMinor: z.number().int().optional(),
-    }),
-  ),
+  // Each scenario is validated on its own so one bad entry cannot abort the batch.
+  scenarios: z.array(z.unknown()),
   options: z
     .object({
       requireNonNegativeTotals: z.boolean().optional(),
@@ -477,30 +479,89 @@ const InvariantInputSchema = z.object({
     .optional(),
 });
 
+type InvalidScenario = NonNullable<RuleInvariantOptions['invalidScenarios']>[number];
+
+function describeScenarioFailure(
+  error: unknown,
+  pathPrefix = '',
+): { message: string; issues?: Array<{ path: string; message: string; code?: string }> } {
+  if (error instanceof z.ZodError) {
+    const issues = error.issues.map((issue) => {
+      const issuePath = [pathPrefix, issue.path.map(String).join('.')].filter(Boolean).join('.');
+      return { path: issuePath || '$', message: issue.message };
+    });
+    return {
+      message: `Invalid scenario: ${issues.map((i) => `${i.path}: ${i.message}`).join('; ')}`,
+      issues,
+    };
+  }
+  if (error instanceof KinetikValidationError) {
+    const formatted = formatSimulationError(error);
+    return {
+      message: formatted.message,
+      issues: error.issues.map((issue) => ({
+        path: issue.path || '$',
+        message: issue.message,
+        ...(issue.code ? { code: issue.code } : {}),
+      })),
+    };
+  }
+  return { message: error instanceof Error ? error.message : String(error) };
+}
+
+/**
+ * Validates every scenario independently. A scenario that fails (wrong shape, missing id,
+ * inputs the product rejects) is returned in `invalid` and the rest are still evaluated.
+ */
 function parseAndValidateScenarios(
   product: Product,
-  rawScenarios: z.infer<typeof InvariantInputSchema>['scenarios'],
-): RuleInvariantScenario[] {
-  return rawScenarios.map((s) => {
-    const cart = CartContextSchema.parse(s.cart);
-    const inputValidation = validateProductInputs(product, cart.inputs);
-    if (!inputValidation.success) {
-      throw new KinetikValidationError(
-        `Invalid inputs for scenario "${s.id}" on product "${product.slug}"`,
-        inputValidation.error.issues,
-        { scenarioId: s.id, productId: product.id, archetype: product.archetype },
-      );
+  rawScenarios: readonly unknown[],
+): { scenarios: RuleInvariantScenario[]; invalid: InvalidScenario[] } {
+  const scenarios: RuleInvariantScenario[] = [];
+  const invalid: InvalidScenario[] = [];
+
+  rawScenarios.forEach((raw, index) => {
+    const rawId =
+      typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+        ? (raw as Record<string, unknown>).id
+        : undefined;
+    const scenarioId =
+      typeof rawId === 'string' && rawId.length > 0 ? rawId : `scenarios[${index}]`;
+    let section = '';
+    try {
+      const s = InvariantScenarioSchema.parse(raw);
+      section = 'cart';
+      const cart = CartContextSchema.parse(s.cart);
+      const inputValidation = validateProductInputs(product, cart.inputs);
+      if (!inputValidation.success) {
+        throw new KinetikValidationError(
+          `Invalid inputs for scenario "${s.id}" on product "${product.slug}"`,
+          inputValidation.error.issues,
+          { scenarioId: s.id, productId: product.id, archetype: product.archetype },
+        );
+      }
+      section = 'environment';
+      const environment = s.environment ? EnvironmentContextSchema.parse(s.environment) : undefined;
+      scenarios.push({
+        id: s.id,
+        description: s.description,
+        cart,
+        environment,
+        expectEligible: s.expectEligible,
+        minTotalMinor: s.minTotalMinor,
+        maxTotalMinor: s.maxTotalMinor,
+      });
+    } catch (error) {
+      const failure = describeScenarioFailure(error, section);
+      invalid.push({
+        scenarioId,
+        message: failure.message,
+        details: { index, ...(failure.issues ? { issues: failure.issues } : {}) },
+      });
     }
-    return {
-      id: s.id,
-      description: s.description,
-      cart,
-      environment: s.environment ? EnvironmentContextSchema.parse(s.environment) : undefined,
-      expectEligible: s.expectEligible,
-      minTotalMinor: s.minTotalMinor,
-      maxTotalMinor: s.maxTotalMinor,
-    };
   });
+
+  return { scenarios, invalid };
 }
 
 /** Runs rule invariant checks across a scenario matrix strictly in-process. */
@@ -509,11 +570,12 @@ export function runInvariantsInProcess(input: unknown): SimulateResult {
     const spec = InvariantInputSchema.parse(input);
     const product = validateProduct(spec.product);
     const ruleSet = validateRuleSet(spec.ruleSet);
-    const scenarios = parseAndValidateScenarios(product, spec.scenarios);
+    const { scenarios, invalid } = parseAndValidateScenarios(product, spec.scenarios);
     const report = checkRuleInvariants(product, ruleSet, scenarios, {
       requireNonNegativeTotals: spec.options?.requireNonNegativeTotals,
       requireLineItemSumMatch: spec.options?.requireLineItemSumMatch,
       monotonicity: spec.options?.monotonicity as MonotonicityCheck[] | undefined,
+      invalidScenarios: invalid,
     });
     return {
       ok: report.ok,
@@ -540,10 +602,11 @@ export function runRegressionInProcess(
     const product = validateProduct(spec.product);
     const baselineRuleSet = validateRuleSet(spec.ruleSet);
     const candidateRuleSet = validateRuleSet(candidateRuleSetDoc);
-    const scenarios = parseAndValidateScenarios(product, spec.scenarios);
+    const { scenarios, invalid } = parseAndValidateScenarios(product, spec.scenarios);
     const report = compareRuleSetRegression(product, baselineRuleSet, candidateRuleSet, scenarios, {
       maxDeltaMinor: options?.maxDeltaMinor,
       maxDeltaPercent: options?.maxDeltaPercent,
+      invalidScenarios: invalid,
     });
     return {
       ok: report.ok,

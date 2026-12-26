@@ -242,6 +242,74 @@ describe('Kinetik.Page', () => {
 });
 
 describe('Kinetik.DataGrid', () => {
+  it('marks the row named by selectedRowKey with aria-current, a data attribute and a highlight on table and mobile targets', () => {
+    const selectedKey = SAMPLE_ROWS[1]?.id as string;
+    const otherKey = SAMPLE_ROWS[0]?.id as string;
+    const { rerender } = render(
+      <Kinetik.TargetProvider target="desktop">
+        <Kinetik.DataGrid
+          data={SAMPLE_ROWS}
+          columns={COLUMNS}
+          getRowKey={(row) => row.id}
+          onRowSelect={() => {}}
+          selectedRowKey={selectedKey}
+        />
+      </Kinetik.TargetProvider>,
+    );
+
+    const selectedRow = document.querySelector(
+      `tr[data-kinetik-row-key="${selectedKey}"]`,
+    ) as HTMLElement;
+    const otherRow = document.querySelector(
+      `tr[data-kinetik-row-key="${otherKey}"]`,
+    ) as HTMLElement;
+    expect(selectedRow.getAttribute('data-kinetik-selected')).toBe('true');
+    expect(selectedRow.getAttribute('aria-current')).toBe('true');
+    expect(selectedRow.style.backgroundColor).not.toBe('');
+    expect(otherRow.hasAttribute('data-kinetik-selected')).toBe(false);
+    expect(otherRow.hasAttribute('aria-current')).toBe(false);
+    expect(otherRow.style.backgroundColor).toBe('');
+    // aria-selected is only valid inside role="grid"; the table keeps its native table role.
+    expect(document.querySelector('[aria-selected]')).toBeNull();
+    expect(document.querySelector('table')?.getAttribute('role')).toBeNull();
+    expect(document.querySelectorAll('[data-kinetik-selected="true"]')).toHaveLength(1);
+
+    rerender(
+      <Kinetik.TargetProvider target="mobile">
+        <Kinetik.DataGrid
+          data={SAMPLE_ROWS}
+          columns={COLUMNS}
+          getRowKey={(row) => row.id}
+          onRowSelect={() => {}}
+          selectedRowKey={selectedKey}
+        />
+      </Kinetik.TargetProvider>,
+    );
+    const selectedItem = document.querySelector(
+      `li[data-kinetik-row-key="${selectedKey}"]`,
+    ) as HTMLElement;
+    expect(selectedItem.getAttribute('data-kinetik-selected')).toBe('true');
+    expect(selectedItem.style.backgroundColor).not.toBe('');
+    expect(
+      selectedItem.querySelector('[data-kinetik-row-select="true"]')?.getAttribute('aria-current'),
+    ).toBe('true');
+    const otherItem = document.querySelector(
+      `li[data-kinetik-row-key="${otherKey}"]`,
+    ) as HTMLElement;
+    expect(otherItem.hasAttribute('data-kinetik-selected')).toBe(false);
+    expect(
+      otherItem.querySelector('[data-kinetik-row-select="true"]')?.hasAttribute('aria-current'),
+    ).toBe(false);
+
+    rerender(
+      <Kinetik.TargetProvider target="mobile">
+        <Kinetik.DataGrid data={SAMPLE_ROWS} columns={COLUMNS} getRowKey={(row) => row.id} />
+      </Kinetik.TargetProvider>,
+    );
+    expect(document.querySelector('[data-kinetik-selected]')).toBeNull();
+    expect(document.querySelector('[aria-current]')).toBeNull();
+  });
+
   it('supports multi-column sort, keyboard navigation, and export on desktop', () => {
     const onRowSelect = vi.fn();
     const onExport = vi.fn();
@@ -718,6 +786,25 @@ describe('Kinetik.Sheet', () => {
 });
 
 describe('Kinetik.StatusBanner', () => {
+  it('styles the action button as a secondary button instead of a bare browser button', () => {
+    render(
+      <Kinetik.TargetProvider target="desktop">
+        <Kinetik.StatusBanner
+          status="warning"
+          message="Sync paused"
+          actionLabel="Retry"
+          onAction={() => {}}
+        />
+      </Kinetik.TargetProvider>,
+    );
+    const button = screen.getByRole('button', { name: 'Retry' });
+    expect(button.style.border).toBe('1px solid var(--kinetik-color-border-default)');
+    expect(button.style.backgroundColor).toBe('var(--kinetik-color-surface-elevated)');
+    expect(button.style.color).toBe('var(--kinetik-color-text-primary)');
+    expect(button.style.fontWeight).toBe('600');
+    expect(button.style.minHeight).not.toBe('');
+  });
+
   it('renders offline alert with queued command count on mobile and adapts across targets', () => {
     const onRetry = vi.fn();
 

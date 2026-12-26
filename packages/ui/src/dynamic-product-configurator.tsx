@@ -29,6 +29,13 @@ export interface DynamicProductConfiguratorProps {
   onChange?: (values: Record<string, unknown>) => void;
   onSubmit?: (values: Record<string, unknown>) => void;
   submitLabel?: string;
+  /**
+   * Do not render the built-in submit button. Submit the form from your own control instead,
+   * e.g. `<button type="submit" form={formId}>` or `form.requestSubmit()`.
+   */
+  hideSubmit?: boolean;
+  /** `id` attribute of the rendered `<form>`, so a button outside it can submit via `form=`. */
+  formId?: string;
   disabled?: boolean;
   className?: string;
 }
@@ -93,10 +100,12 @@ export function DynamicProductConfigurator({
   onChange,
   onSubmit,
   submitLabel = 'Continue',
+  hideSubmit = false,
+  formId,
   disabled = false,
   className,
 }: DynamicProductConfiguratorProps) {
-  const formId = useId();
+  const fieldIdPrefix = useId();
   const isControlled = controlledValues !== undefined;
   const [internalValues, setInternalValues] = useState<Record<string, unknown>>(() =>
     buildInitialState(product, initialValues),
@@ -150,6 +159,7 @@ export function DynamicProductConfigurator({
 
   return (
     <form
+      id={formId}
       onSubmit={handleSubmit}
       className={className}
       data-kinetik-component="dynamic-product-configurator"
@@ -162,7 +172,7 @@ export function DynamicProductConfigurator({
       {entries.map(([key, schema]) => {
         const label = getFieldLabel(key, schema);
         const required = requiredSet.has(key);
-        const fieldId = `${formId}-${key}`;
+        const fieldId = `${fieldIdPrefix}-${key}`;
         const widget = schema['x-kinetik-widget'];
         const fieldError = getFieldError(key);
         const currentValue = currentValues[key];
@@ -407,9 +417,11 @@ export function DynamicProductConfigurator({
         );
       })}
 
-      <button type="submit" disabled={disabled}>
-        {submitLabel}
-      </button>
+      {hideSubmit ? null : (
+        <button type="submit" disabled={disabled}>
+          {submitLabel}
+        </button>
+      )}
     </form>
   );
 }

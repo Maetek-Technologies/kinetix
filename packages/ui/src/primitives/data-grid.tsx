@@ -29,6 +29,11 @@ export interface KinetikDataGridProps<T> {
   columns: readonly KinetikDataGridColumn<T>[];
   getRowKey: (row: T) => string;
   onRowSelect?: (row: T) => void;
+  /**
+   * Key (as returned by `getRowKey`) of the row to mark as the current selection, e.g. the row a
+   * docked inspector belongs to. Controlled: update it from `onRowSelect`.
+   */
+  selectedRowKey?: string;
   onExport?: (rows: readonly T[]) => void;
   swipeActions?: readonly KinetikDataGridSwipeAction<T>[];
   emptyMessage?: string;
@@ -52,6 +57,11 @@ function getDefaultCellValue<T>(row: T, key: string): string | number {
   }
   return raw === null || raw === undefined ? '' : String(raw);
 }
+
+// The table keeps its native `table` role, where `aria-selected` is not allowed on rows, so the
+// selected row is exposed with `aria-current` and `data-kinetik-selected`.
+const SELECTED_ROW_BACKGROUND = `var(--kinetik-color-surface-subtle, ${KINETIK_TOKENS.color.surface.subtle})`;
+const SELECTED_ROW_MARKER = `inset 3px 0 0 var(--kinetik-color-brand-primary, ${KINETIK_TOKENS.color.brand.primary})`;
 
 function compareValues(a: string | number, b: string | number): number {
   if (typeof a === 'number' && typeof b === 'number') {
@@ -81,6 +91,7 @@ export function KinetikDataGrid<T>({
   columns,
   getRowKey,
   onRowSelect,
+  selectedRowKey,
   onExport,
   swipeActions,
   emptyMessage = 'No records found.',
@@ -218,12 +229,17 @@ export function KinetikDataGrid<T>({
         >
           {sortedData.map((row) => {
             const key = getRowKey(row);
+            const isSelected = selectedRowKey !== undefined && key === selectedRowKey;
             return (
               <li
                 key={key}
                 data-kinetik-row-key={key}
+                data-kinetik-selected={isSelected ? 'true' : undefined}
                 style={{
-                  border: `1px solid ${KINETIK_TOKENS.color.border.subtle}`,
+                  ...(isSelected
+                    ? { backgroundColor: SELECTED_ROW_BACKGROUND, boxShadow: SELECTED_ROW_MARKER }
+                    : {}),
+                  border: `1px solid ${isSelected ? KINETIK_TOKENS.color.border.default : KINETIK_TOKENS.color.border.subtle}`,
                   borderRadius: KINETIK_TOKENS.radius.md,
                   padding: KINETIK_TOKENS.spacing.sm,
                   display: 'flex',
@@ -234,6 +250,7 @@ export function KinetikDataGrid<T>({
                 <button
                   type="button"
                   data-kinetik-row-select="true"
+                  aria-current={isSelected ? 'true' : undefined}
                   onClick={() => onRowSelect?.(row)}
                   style={{
                     minHeight: KINETIK_TOKENS.touch.minTarget,
@@ -391,6 +408,7 @@ export function KinetikDataGrid<T>({
             {sortedData.map((row, index) => {
               const key = getRowKey(row);
               const isFocused = resolvedTarget === 'desktop' && index === focusedIndex;
+              const isSelected = selectedRowKey !== undefined && key === selectedRowKey;
               return (
                 <tr
                   key={key}
@@ -399,6 +417,8 @@ export function KinetikDataGrid<T>({
                   }}
                   data-kinetik-row-key={key}
                   data-kinetik-focused={isFocused ? 'true' : undefined}
+                  data-kinetik-selected={isSelected ? 'true' : undefined}
+                  aria-current={isSelected ? 'true' : undefined}
                   tabIndex={0}
                   onFocus={() => setFocusedIndex(index)}
                   onClick={(event) => {
@@ -413,6 +433,9 @@ export function KinetikDataGrid<T>({
                     height: preset.rowHeight,
                     borderBottom: `1px solid ${KINETIK_TOKENS.color.border.subtle}`,
                     cursor: onRowSelect ? 'pointer' : 'default',
+                    ...(isSelected
+                      ? { backgroundColor: SELECTED_ROW_BACKGROUND, boxShadow: SELECTED_ROW_MARKER }
+                      : {}),
                   }}
                 >
                   {columns.map((column) => (

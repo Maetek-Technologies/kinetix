@@ -13,7 +13,7 @@ export {
   type VerifiedIdentity,
 } from './auth';
 export { HttpError, mapErrorToHttp, type MappedHttpError } from './errors';
-export { createKinetikServer, Kinetik } from './kinetik';
+export { createKinetikServer, Kinetik, type StoredDefinitionAuditEntry } from './kinetik';
 export {
   executeEffects,
   type ExecuteEffectsInput,
@@ -40,6 +40,7 @@ export {
   type KinetikAuthContext,
   type KinetikAuthRole,
   type KinetikCorsConfig,
+  type KinetikPublicCatalogConfig,
   type KinetikPublicEstimatesConfig,
   type KinetikServerConfig,
   type KinetikSweeperConfig,

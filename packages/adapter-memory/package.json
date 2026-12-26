@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-adapter-memory",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "In-memory storage, payments and events for Kinetik. Try it or run tests without a database or any accounts.",
   "type": "module",
   "license": "MIT",

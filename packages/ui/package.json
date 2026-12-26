@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-ui",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "React components for Kinetik product forms, quotes and checkout, with layouts for web, desktop and mobile.",
   "type": "module",
   "license": "MIT",

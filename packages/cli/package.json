@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-cli",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Scaffold, validate and simulate Kinetik pricing and workflows from the command line. Includes an MCP server for coding agents.",
   "type": "module",
   "license": "MIT",

@@ -1,5 +1,24 @@
 # @maetek/kinetik-ui
 
+## 0.8.0
+
+### Minor Changes
+
+- 692d28f: Rideshare test 5 remediation (`#122`, `#144`, `#146`):
+
+  - `DynamicProductConfigurator` accepts `hideSubmit` and `formId`, so you can submit from your own `<button type="submit" form={formId}>`.
+  - `Kinetik.DataGrid` takes a controlled `selectedRowKey`. The row is highlighted and exposed with `aria-current="true"` and `data-kinetik-selected="true"`.
+  - `Kinetik.StatusBanner` action button uses the shared secondary button style.
+
+### Patch Changes
+
+- Updated dependencies [692d28f]
+- Updated dependencies [692d28f]
+- Updated dependencies [692d28f]
+  - @maetek/kinetik-client@0.9.0
+  - @maetek/kinetik-core@0.9.0
+  - @maetek/kinetik-react@0.8.0
+
 ## 0.7.0
 
 ### Minor Changes

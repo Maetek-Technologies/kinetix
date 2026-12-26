@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-example-rideshare",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "private": true,
   "description": "Reference ride-share server and two-sided rider/driver demo built on Kinetik (MetroRide).",
   "type": "module",

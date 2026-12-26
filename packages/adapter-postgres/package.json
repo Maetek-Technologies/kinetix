@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-adapter-postgres",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "PostgreSQL storage for Kinetik, built on Drizzle ORM, with PostGIS helpers.",
   "type": "module",
   "license": "MIT",

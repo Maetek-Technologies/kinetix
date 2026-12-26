@@ -1,5 +1,34 @@
 # @maetek/kinetik-server
 
+## 0.9.0
+
+### Minor Changes
+
+- 692d28f: Rideshare test 5 remediation, payments (`#127`, `#135`, `#136`, `#138`):
+
+  - **Refund payload guard widened (`#135`, behaviour change):** an `admin`/`system` payload on a `REFUND_PAYMENT` transition that carries any numeric value but no `refundAmountMinor` is refused with `422 INVALID_TRANSITION_PAYLOAD` instead of refunding the whole charge. Send no numbers for a full refund.
+  - **Stored workflow versions keep working (`#138`):** sessions are created against stored workflow versions using the structural rules only, so a publish-time rule added in a later release does not stop new sessions on a version that was valid when published. Publishing still runs every rule. Workflows stored under 0.7.0 with `amountMinor`, `amount`, `refundAmount` or `refundMinor` keep working; partial refunds on them must send `refundAmountMinor`.
+  - **Operator metrics are reported (`#127`):** `RECALCULATE_FINAL_QUOTE` reads metered usage only from `actualDistanceMiles`, `actualDurationMinutes` and `actualMetrics`. Its effect result now carries `operatorMetricsApplied` and `operatorMetricsKeys`, so a payload that changed nothing is visible.
+  - **No-show fee basis (`#136`):** `APPLY_CANCELLATION_POLICY` writes `cancellationFeeBasis` to the session context, effect details and `payment.updated` event: `'client_bounded'` when a charged fee rested on phone timestamps (`waitTimeSource: 'client_bounded'`), otherwise `'server'`. Phone timestamps are claims, not proof; review such fees. `cancellationFeeBasis` is mirrored with the other payment ledger checkpoints.
+  - **`server.auditStoredDefinitions(tenantId)` (`#138`):** returns the stored workflow versions that fail today's publish-time rules as `{ kind, id, version, issues }` (`StoredDefinitionAuditEntry`). It only reads; run it after an upgrade.
+
+  Rideshare test 5 remediation, sessions, streams and operations (`#124`, `#139`, `#140`, `#141`, `#143`, `#145`, `#149`, `#153`):
+
+  - **Metadata tags wait for transitions (`#139`, behaviour change):** `PATCH /v1/admin/sessions/:sessionId/metadata` answers `409 SESSION_TRANSITION_IN_PROGRESS` (`details.event`) while the session has an unfinished transition, including one waiting on 3-D Secure. Before, the tag was written and could make the transition lose its commit after its effects had run. Retry the tag once the transition has finished.
+  - **Transitions survive tags and position pings (`#139`):** a transition whose claim loses the compare-and-swap only to a metadata tag or a position ping is evaluated and claimed again, up to twice, before any effect runs. Any other conflict still answers `409 SESSION_CONFLICT`.
+  - **Streams close when the credential ends (`#153`, behaviour change):** new optional `KinetikAuthContext.expiresAt` / `VerifiedIdentity.expiresAt`. `createOidcJwksVerifier` sets it to `exp` plus `clockToleranceSeconds`, and `createMultiIdpAuth` passes it through, so streams opened with such tokens now close at that instant instead of staying open. Every SSE stream sends a final `stream.auth_expired` frame (`data.reason: 'expired'` with `expiresAt`, or `'revoked'`; no SSE `id`, never on the event bus) and closes; clients reconnect with a fresh token. New `revalidateStreamAuth` + `streamAuthRecheckSeconds` (both required) close streams of users who signed out or lost a role.
+  - **`authorizeSession` sees the event (`#143`):** for `POST /v1/checkout/sessions/:sessionId/events` the request also carries `event` and the raw, not yet schema-validated `payload`, so a hook can refuse, say, `ASSIGN_OPERATOR` to an unapproved id (`404 SESSION_NOT_FOUND`, like every denial). `payment/confirm` passes neither.
+  - **Events route parses the body first (`#143`, behaviour change):** a malformed body on an unknown or inaccessible session now answers `400` instead of `404 SESSION_NOT_FOUND`.
+  - **`session.metadata_updated` (`#141`):** a metadata `PATCH` publishes `{ metadata, changedKeys, mode, actorId, actorRole }` on the admin stream, the ride stream, and the operator stream for rides the operator may access. It is not written to session history or the audit record.
+  - **Shared ride subscriptions (`#140`):** all viewers of one ride on a server instance share one event-bus subscription and one session read per event.
+  - **Health probes (`#149`, `#124`):** new `healthCheckTimeoutMs` (default `2000`, `0` disables): `GET /v1/health` and `server.checkHealth()` answer unhealthy (`503 STORAGE_UNHEALTHY`) when storage does not answer in time, where they used to hang. New `GET /v1/health/live` (no auth, never touches storage, always `200`) for liveness probes; keep `/v1/health` for readiness. `503 STORAGE_UNHEALTHY` also carries `details.missingColumns` when the adapter reports missing columns.
+  - **Public catalog (`#145`):** opt-in `publicCatalog: true | { defaultTenantId }` lets requests without an `Authorization` header read a reduced product from `GET /v1/catalog/products/:slug` (`workflow` and `inventory` are `null`). Tenant from `X-Kinetik-Tenant`, `?tenantId=`, `publicCatalog.defaultTenantId`, then `publicEstimates.defaultTenantId`, else `400 MISSING_TENANT`. Requests with an `Authorization` header are authenticated as before.
+
+### Patch Changes
+
+- Updated dependencies [692d28f]
+  - @maetek/kinetik-core@0.9.0
+
 ## 0.8.0
 
 ### Minor Changes

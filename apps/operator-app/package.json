@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-operator-app",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "private": true,
   "description": "Tauri v2 Operator / Driver fulfillment app with offline command queue and watch GPS telemetry.",
   "type": "module",

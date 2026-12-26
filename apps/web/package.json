@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-web",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "private": true,
   "description": "Official kinetik.build landing page, live pricing playground, and searchable documentation portal.",
   "type": "module",

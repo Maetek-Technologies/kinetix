@@ -1,6 +1,6 @@
 {
   "name": "@maetek/kinetik-core",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Pricing rules, checkout workflows and product schemas for Kinetik, the order-to-fulfillment framework. Pure TypeScript with no I/O.",
   "type": "module",
   "license": "MIT",

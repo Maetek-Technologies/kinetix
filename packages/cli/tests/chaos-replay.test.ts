@@ -577,4 +577,242 @@ describe('CLI chaos simulation, invariants, replay, and new MCP tools', () => {
       ).singleChargePreserved,
     ).toBe(true);
   });
+
+  it('advances the chaos clock from event timestamps so no-show waits are enforced and satisfied', async () => {
+    const noShowWorkflow = validateWorkflow({
+      id: 'wf_chaos_no_show',
+      tenantId: 'tnt_chaos',
+      name: 'Chaos No-Show Flow',
+      version: 1,
+      initialState: 'Quote',
+      states: {
+        Quote: {
+          id: 'Quote',
+          label: 'Quote',
+          uiStepSchema: { stepType: 'payment_authorization' },
+          transitions: [
+            {
+              event: 'HOLD',
+              target: 'Held',
+              allowedActors: ['customer'],
+              effects: [{ type: 'CREATE_PAYMENT_HOLD' }],
+            },
+          ],
+        },
+        Held: {
+          id: 'Held',
+          label: 'Held',
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'ARRIVE',
+              target: 'Arrived',
+              allowedActors: ['operator'],
+              effects: [{ type: 'ASSIGN_OPERATOR' }],
+            },
+          ],
+        },
+        Arrived: {
+          id: 'Arrived',
+          label: 'Arrived',
+          uiStepSchema: { stepType: 'live_fulfillment' },
+          transitions: [
+            {
+              event: 'NO_SHOW',
+              target: 'NoShow',
+              allowedActors: ['operator'],
+              effects: [
+                {
+                  type: 'APPLY_CANCELLATION_POLICY',
+                  params: {
+                    mode: 'no_show',
+                    noShowWaitSeconds: 300,
+                    noShowFeeMinor: 500,
+                    onEarlyNoShow: 'reject',
+                  },
+                },
+              ],
+            },
+          ],
+        },
+        NoShow: {
+          id: 'NoShow',
+          label: 'No Show',
+          terminal: true,
+          uiStepSchema: { stepType: 'receipt' },
+        },
+      },
+    });
+
+    const buildInput = (noShowTimestamp: string | undefined) => ({
+      product: PRODUCT,
+      ruleSet: RULESET,
+      cart: { quantity: 1, inputs: {}, metrics: { distanceMiles: 4 } },
+      environment: { timestamp: '2026-03-01T10:00:00.000Z' },
+      workflow: noShowWorkflow,
+      faults: [],
+      events: [
+        {
+          event: 'HOLD',
+          actor: { id: 'rider_1', role: 'customer' },
+          payload: { paymentMethodId: 'pm_card' },
+          timestamp: '2026-03-01T10:00:05.000Z',
+        },
+        {
+          event: 'ARRIVE',
+          actor: { id: 'driver_1', role: 'operator' },
+          timestamp: '2026-03-01T10:05:00.000Z',
+        },
+        {
+          event: 'NO_SHOW',
+          actor: { id: 'driver_1', role: 'operator' },
+          ...(noShowTimestamp ? { timestamp: noShowTimestamp } : {}),
+        },
+      ],
+    });
+
+    // 10 s after arrival: refused.
+    const early = await runChaosSimulation(buildInput('2026-03-01T10:05:10.000Z'));
+    expect(early.ok).toBe(false);
+    expect(early.error?.event).toBe('NO_SHOW');
+    expect(early.error?.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+    expect(early.finalState).toBe('Arrived');
+
+    // 340 s after arrival: passes.
+    const late = await runChaosSimulation(buildInput('2026-03-01T10:10:40.000Z'));
+    expect(late.error).toBeUndefined();
+    expect(late.ok).toBe(true);
+    expect(late.finalState).toBe('NoShow');
+
+    // A step without a timestamp keeps the current clock (0 s after arrival): refused.
+    const untimed = await runChaosSimulation(buildInput(undefined));
+    expect(untimed.ok).toBe(false);
+    expect(untimed.error?.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+
+    // The clock never moves backwards: an earlier timestamp behaves like "no time passed".
+    const backwards = await runChaosSimulation(buildInput('2026-03-01T09:00:00.000Z'));
+    expect(backwards.ok).toBe(false);
+    expect(backwards.error?.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+
+    // An unparseable event timestamp is an input error, not a silent fixed clock.
+    const garbage = await runChaosSimulation(buildInput('not-a-date'));
+    expect(garbage.ok).toBe(false);
+    expect(garbage.stage).toBe('input');
+    expect(garbage.error?.message).toContain('events.2.timestamp');
+  });
+
+  it('prints the real input error in text mode for simulate --chaos and omits singleCharge when nothing ran', async () => {
+    const dir = makeTempDir();
+    const inputPath = path.join(dir, 'empty.json');
+    writeFileSync(inputPath, '{}');
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(['simulate', '--input', inputPath, '--chaos'], {
+      cwd: dir,
+      stdout: (chunk) => out.push(chunk),
+      stderr: (chunk) => err.push(chunk),
+    });
+    expect(code).toBe(1);
+    const stdoutText = out.join('');
+    const stderrText = err.join('');
+    expect(stdoutText).not.toContain('singleCharge');
+    expect(stdoutText).toContain('Chaos not run');
+    expect(stderrText).toContain('Invalid chaos simulation input');
+    expect(stderrText).toMatch(/^\s*cart: .+$/m);
+    // Zod issues are rendered as `path: message` lines, not a raw JSON dump.
+    expect(stderrText).not.toContain('"code"');
+    expect(stderrText).not.toContain('[\n');
+
+    // JSON shape is preserved; the new `stage` field says no run happened.
+    const jsonOut: string[] = [];
+    const jsonCode = await runCli(['simulate', '--input', inputPath, '--chaos', '--json'], {
+      cwd: dir,
+      stdout: (chunk) => jsonOut.push(chunk),
+    });
+    expect(jsonCode).toBe(1);
+    const parsed = JSON.parse(jsonOut.join(''));
+    expect(parsed.ok).toBe(false);
+    expect(parsed.stage).toBe('input');
+    expect(parsed.invariants.evaluated).toBe(false);
+    expect(parsed.invariants.singleChargePreserved).toBe(false);
+    expect(parsed.error.message).toContain('cart: ');
+    expect(parsed.retriesPerformed).toBe(0);
+
+    // A domain document that fails validation is reported with its field path.
+    const badProductPath = path.join(dir, 'bad-product.json');
+    writeFileSync(
+      badProductPath,
+      JSON.stringify({
+        product: { ...PRODUCT, baseCurrency: 'dollars' },
+        ruleSet: RULESET,
+        cart: { quantity: 1, inputs: {}, metrics: { distanceMiles: 4 } },
+        workflow: WORKFLOW,
+      }),
+    );
+    const badErr: string[] = [];
+    const badOut: string[] = [];
+    const badCode = await runCli(['simulate', '--input', badProductPath, '--chaos'], {
+      cwd: dir,
+      stdout: (chunk) => badOut.push(chunk),
+      stderr: (chunk) => badErr.push(chunk),
+    });
+    expect(badCode).toBe(1);
+    expect(badOut.join('')).not.toContain('singleCharge');
+    expect(badErr.join('')).toContain('baseCurrency');
+  });
+
+  it('prints the failing event, code, and message in text mode when a chaos event is refused', async () => {
+    const dir = makeTempDir();
+    const inputPath = path.join(dir, 'refused.json');
+    writeFileSync(
+      inputPath,
+      JSON.stringify({
+        product: PRODUCT,
+        ruleSet: RULESET,
+        cart: { quantity: 1, inputs: {}, metrics: { distanceMiles: 4 } },
+        workflow: WORKFLOW,
+        faults: [],
+        events: [{ event: 'NOT_AN_EVENT', actor: { id: 'rider_1', role: 'customer' } }],
+      }),
+    );
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCli(['simulate', '--input', inputPath, '--chaos'], {
+      cwd: dir,
+      stdout: (chunk) => out.push(chunk),
+      stderr: (chunk) => err.push(chunk),
+    });
+    expect(code).toBe(1);
+    expect(out.join('')).toContain('Chaos failed');
+    expect(out.join('')).toContain('singleCharge=true');
+    expect(err.join('')).toContain('NOT_AN_EVENT');
+    expect(err.join('')).toMatch(/\[[A-Z_]+\]/);
+
+    const okOut: string[] = [];
+    const okPath = path.join(dir, 'ok.json');
+    writeFileSync(
+      okPath,
+      JSON.stringify({
+        product: PRODUCT,
+        ruleSet: RULESET,
+        cart: { quantity: 1, inputs: {}, metrics: { distanceMiles: 4 } },
+        workflow: WORKFLOW,
+        events: [
+          {
+            event: 'HOLD',
+            actor: { id: 'rider_1', role: 'customer' },
+            payload: { paymentMethodId: 'pm_card' },
+          },
+        ],
+      }),
+    );
+    const okCode = await runCli(['simulate', '--input', okPath, '--chaos'], {
+      cwd: dir,
+      stdout: (chunk) => okOut.push(chunk),
+    });
+    expect(okCode).toBe(0);
+    expect(okOut.join('')).toContain('Chaos passed');
+    expect(okOut.join('')).toContain('singleCharge=true');
+  });
 });

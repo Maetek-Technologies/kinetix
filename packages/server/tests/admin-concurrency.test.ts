@@ -782,3 +782,145 @@ describe('admin optimistic concurrency', () => {
     expect((await base.storage.getWorkflowById(TENANT, 'checkout'))?.version).toBe(1);
   });
 });
+
+describe('session metadata tags racing a transition (rideshare-test-5 #139)', () => {
+  const patchTag = (t: Awaited<ReturnType<typeof setup>>, sessionId: string, tag: string) =>
+    t.call('admin', 'PATCH', `/v1/admin/sessions/${sessionId}/metadata`, {
+      metadata: { tag },
+    });
+
+  it('refuses a tag with 409 SESSION_TRANSITION_IN_PROGRESS while a charge is running, so the step still commits', async () => {
+    let duringCharge: (() => Promise<void>) | null = null;
+    const t = await setup({
+      wrapPayments: (payments) =>
+        new Proxy(payments, {
+          get(target, prop, receiver) {
+            const value = Reflect.get(target, prop, receiver);
+            if (typeof value !== 'function') {
+              return value;
+            }
+            return async (...args: unknown[]) => {
+              const hook = duringCharge;
+              duringCharge = null;
+              await hook?.();
+              return (value as (...inner: unknown[]) => unknown).apply(target, args);
+            };
+          },
+        }),
+    });
+    const session = await t.session();
+
+    let tagStatus = 0;
+    let tagCode = '';
+    duringCharge = async () => {
+      const tagged = await patchTag(t, session.id, 'mid-charge');
+      tagStatus = tagged.status;
+      tagCode = tagged.body.error.code;
+    };
+
+    const paid = await t.send(session.id, 'PAY', { paymentMethodId: 'pm_1' });
+    expect(tagStatus).toBe(409);
+    expect(tagCode).toBe('SESSION_TRANSITION_IN_PROGRESS');
+    expect(paid.status).toBe(200);
+    expect(paid.body.data.session.currentState).toBe('Paid');
+    expect(t.captured()).toBe(1);
+
+    const stored = await t.storage.getSessionById(TENANT, session.id);
+    expect(stored?.pendingTransition).toBeUndefined();
+    expect(stored?.metadata).toBeUndefined();
+
+    // Once the step has committed the tag is accepted again.
+    const later = await patchTag(t, session.id, 'after');
+    expect(later.status).toBe(200);
+    expect(later.body.data.session.metadata).toEqual({ tag: 'after' });
+  });
+
+  it('refuses a tag while a transition waits for 3-D Secure and leaves the journal untouched', async () => {
+    const t = await setup({ requiresAction: () => true });
+    const session = await t.session();
+    const waiting = await t.send(session.id, 'PAY', { paymentMethodId: 'pm_3ds' });
+    expect(waiting.status).toBe(402);
+    const before = await t.storage.getSessionById(TENANT, session.id);
+    expect(before?.pendingTransition).toBeDefined();
+
+    const tagged = await patchTag(t, session.id, 'while-waiting');
+    expect(tagged.status).toBe(409);
+    expect(tagged.body.error.code).toBe('SESSION_TRANSITION_IN_PROGRESS');
+    expect(await t.storage.getSessionById(TENANT, session.id)).toEqual(before);
+  });
+
+  function interceptClaim(
+    t: Awaited<ReturnType<typeof setup>>,
+    beforeClaim: (claimAttempt: number) => Promise<void>,
+  ) {
+    const original = t.storage.compareAndSaveSession.bind(t.storage);
+    let claims = 0;
+    let busy = false;
+    t.storage.compareAndSaveSession = async (tenantId, next, expectedRevision, options) => {
+      const isClaim =
+        !busy && next.pendingTransition?.event === 'PAY' && next.currentState === 'Cart';
+      if (isClaim && next.pendingTransition?.nextEffectIndex === 0) {
+        claims += 1;
+        busy = true;
+        try {
+          await beforeClaim(claims);
+        } finally {
+          busy = false;
+        }
+      }
+      return original(tenantId, next, expectedRevision, options);
+    };
+    return { claims: () => claims };
+  }
+
+  it('re-reads and claims again when a tag lands just before the claim, charging exactly once', async () => {
+    const t = await setup();
+    const session = await t.session();
+    const intercepted = interceptClaim(t, async (attempt) => {
+      if (attempt === 1) {
+        expect((await patchTag(t, session.id, 'just-before')).status).toBe(200);
+      }
+    });
+
+    const paid = await t.send(session.id, 'PAY', { paymentMethodId: 'pm_1' });
+    expect(paid.status).toBe(200);
+    expect(intercepted.claims()).toBe(2);
+    expect(paid.body.data.session.currentState).toBe('Paid');
+    expect(paid.body.data.session.metadata).toEqual({ tag: 'just-before' });
+    expect(paid.body.data.session.history.filter((entry) => entry.event === 'PAY')).toHaveLength(1);
+    expect(t.captured()).toBe(1);
+    expect(t.payments.listIntents(TENANT)).toHaveLength(1);
+  });
+
+  it('gives up with 409 SESSION_CONFLICT after a bounded number of claim attempts and charges nothing', async () => {
+    const t = await setup();
+    const session = await t.session();
+    const intercepted = interceptClaim(t, async (attempt) => {
+      expect((await patchTag(t, session.id, `tag-${attempt}`)).status).toBe(200);
+    });
+
+    const refused = await t.send(session.id, 'PAY', { paymentMethodId: 'pm_1' });
+    expect(refused.status).toBe(409);
+    expect(refused.body.error.code).toBe('SESSION_CONFLICT');
+    expect(intercepted.claims()).toBe(3);
+    expect(t.payments.listIntents(TENANT)).toHaveLength(0);
+    const stored = await t.storage.getSessionById(TENANT, session.id);
+    expect(stored?.currentState).toBe('Cart');
+    expect(stored?.pendingTransition).toBeUndefined();
+  });
+
+  it('does not retry the claim when a real transition won the race', async () => {
+    const t = await setup();
+    const session = await t.session();
+    const intercepted = interceptClaim(t, async () => {
+      expect((await t.send(session.id, 'CANCEL')).status).toBe(200);
+    });
+
+    const refused = await t.send(session.id, 'PAY', { paymentMethodId: 'pm_1' });
+    expect(refused.status).toBe(409);
+    expect(refused.body.error.code).toBe('SESSION_CONFLICT');
+    expect(intercepted.claims()).toBe(1);
+    expect(t.payments.listIntents(TENANT)).toHaveLength(0);
+    expect((await t.storage.getSessionById(TENANT, session.id))?.currentState).toBe('Cancelled');
+  });
+});

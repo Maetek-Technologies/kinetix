@@ -98,6 +98,9 @@ function asNonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
+/** Largest timestamp a `Date` can represent. */
+const MAX_DATE_MS = 8.64e15;
+
 /**
  * Verifies RS256 and ES256 OIDC JWTs using standard Web Crypto (`globalThis.crypto.subtle`)
  * with zero external dependencies — compatible with Node.js, Bun, Deno, and Cloudflare Workers.
@@ -308,6 +311,11 @@ export function createOidcJwksVerifier(config: OidcJwksVerifierConfig): Identity
         phone: asNonEmptyString(claims.phone_number),
         locale: asNonEmptyString(claims.locale),
         metadata: mapping.metadata,
+        // Requests are accepted until `exp + clockToleranceSeconds`; streams end at the same instant.
+        ...(typeof claims.exp === 'number' &&
+        (claims.exp + clockToleranceSeconds) * 1000 <= MAX_DATE_MS
+          ? { expiresAt: new Date((claims.exp + clockToleranceSeconds) * 1000).toISOString() }
+          : {}),
       };
     },
   };

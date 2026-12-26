@@ -258,8 +258,21 @@ export function App({
       if (result.flushed > 0) {
         appendLog(`Flushed ${result.flushed} offline command(s)`);
       }
+      for (const entry of result.dropped) {
+        appendLog(
+          `Dropped offline ${entry.command.event ?? entry.command.kind}: ${entry.code} (${entry.message})`,
+        );
+      }
       if (result.error) {
         setError(`Sync paused: ${result.error}`);
+      } else if (result.dropped.length > 0) {
+        const first = result.dropped[0];
+        const detail = first
+          ? `: ${first.command.event ?? first.command.kind} — ${first.message}`
+          : '';
+        setError(
+          `${result.dropped.length} offline step(s) were refused and not applied${detail}. They will not be retried; repeat the action if it still applies.`,
+        );
       }
       if (session) {
         const latest = await env.driverClient.getSession(session.id);

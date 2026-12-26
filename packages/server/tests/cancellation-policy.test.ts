@@ -1303,4 +1303,72 @@ describe('APPLY_CANCELLATION_POLICY client_bounded waitTimeSource', () => {
       });
     }
   });
+
+  it('136: marks a no-show fee that rests on phone time with cancellationFeeBasis: "client_bounded"', async () => {
+    const t = await setupOfflineNoShow({
+      waitTimeSource: 'client_bounded',
+      noShowFeeMinor: 500,
+      noShowWaitSeconds: 300,
+    });
+
+    // Lead D: claimed long enough ago, ARRIVE sent with an old phone time, NO_SHOW right after it.
+    t.advance(400);
+    expect((await t.sendWithClientTs('ARRIVE', isoAt(30))).status).toBe(200);
+    const noShowRes = await t.sendWithClientTs('NO_SHOW', isoAt(400));
+    expect(noShowRes.status).toBe(200);
+    expect(noShowRes.body.data.session.context.cancellationFeeMinor).toBe(500);
+    expect(noShowRes.body.data.session.context.cancellationFeeBasis).toBe('client_bounded');
+
+    const executed = (
+      noShowRes.body.data as unknown as {
+        effectsExecuted: Array<{ type: string; details?: Record<string, unknown> }>;
+      }
+    ).effectsExecuted;
+    expect(executed[0]?.details).toMatchObject({
+      action: 'charged_fee',
+      elapsedSource: 'client_bounded',
+      cancellationFeeBasis: 'client_bounded',
+    });
+
+    const stored = await t.storage.getSessionById(TENANT, t.sessionId);
+    expect(stored?.context.cancellationFeeBasis).toBe('client_bounded');
+    expect(stored?.pendingTransition).toBeUndefined();
+  });
+
+  it('136: a fee measured on the server clock carries cancellationFeeBasis: "server"', async () => {
+    const t = await setupOfflineNoShow({
+      waitTimeSource: 'client_bounded',
+      noShowFeeMinor: 500,
+      noShowWaitSeconds: 300,
+    });
+
+    expect((await t.sendWithClientTs('ARRIVE')).status).toBe(200);
+    t.advance(301);
+    const noShowRes = await t.sendWithClientTs('NO_SHOW');
+    expect(noShowRes.status).toBe(200);
+    expect(noShowRes.body.data.session.context.cancellationFeeMinor).toBe(500);
+    expect(noShowRes.body.data.session.context.cancellationFeeBasis).toBe('server');
+  });
+
+  it('136: clients cannot write cancellationFeeBasis', async () => {
+    const t = await setupOfflineNoShow({ waitTimeSource: 'client_bounded' });
+    const viaPayload = await t.call(
+      'driver',
+      'POST',
+      `/v1/checkout/sessions/${t.sessionId}/events`,
+      {
+        event: 'ARRIVE',
+        payload: { cancellationFeeBasis: 'server' },
+      },
+    );
+    expect(viaPayload.status).toBe(422);
+    expect(viaPayload.body.error.code).toBe('INVALID_TRANSITION_PAYLOAD');
+
+    const quoteRes = await t.quote({ productId: 'prod_offline_ns' });
+    const viaInitialContext = await t.create({
+      quoteId: quoteRes.body.data.quote.id,
+      initialContext: { cancellationFeeBasis: 'server' },
+    });
+    expect(viaInitialContext.status).toBe(422);
+  });
 });

@@ -434,3 +434,216 @@ describe('GET /v1/admin/events/stream', () => {
     }
   });
 });
+
+describe('streams end with the sign-in (rideshare-test-5 #153)', () => {
+  const NOW_MS = Date.parse('2026-12-24T15:00:00Z');
+  const tenantId = 'tnt_ops';
+
+  function expiringAuth(
+    expiresInMs: Record<string, number | undefined>,
+  ): KinetikServerConfig['auth'] {
+    const users: Record<string, KinetikAuthContext> = {
+      'Bearer admin': { userId: 'u_admin', role: 'admin', tenantId },
+      'Bearer rider1': { userId: 'u_rider_1', role: 'customer', tenantId },
+      'Bearer driver1': { userId: 'u_driver_1', role: 'operator', tenantId },
+    };
+    return {
+      verifyRequest: (req) => {
+        const bearer = req.headers.get('Authorization') ?? '';
+        const user = users[bearer];
+        if (!user) {
+          return null;
+        }
+        const ttl = expiresInMs[bearer];
+        return ttl === undefined
+          ? user
+          : { ...user, expiresAt: new Date(NOW_MS + ttl).toISOString() };
+      },
+    };
+  }
+
+  async function open(
+    server: Awaited<ReturnType<typeof createStreamFixture>>['server'],
+    path: string,
+    bearer: string,
+  ) {
+    const controller = new AbortController();
+    const res = await server.fetch(
+      new Request(`http://localhost${path}`, {
+        headers: { Authorization: bearer },
+        signal: controller.signal,
+      }),
+    );
+    expect(res.status).toBe(200);
+    const reader = res.body?.getReader();
+    const decoder = new TextDecoder();
+    let raw = '';
+    let ended = false;
+    const done = (async () => {
+      while (true) {
+        const chunk = await reader?.read();
+        if (!chunk || chunk.done) {
+          break;
+        }
+        raw += decoder.decode(chunk.value, { stream: true });
+      }
+      ended = true;
+    })().catch(() => {});
+    return {
+      raw: () => raw,
+      ended: () => ended,
+      abort: () => controller.abort(),
+      /** Resolves true when the server ended the stream by itself within the time limit. */
+      async closedByServer(timeoutMs = 1000) {
+        await Promise.race([done, new Promise((resolve) => setTimeout(resolve, timeoutMs))]);
+        const byServer = ended;
+        controller.abort();
+        await done;
+        return byServer;
+      },
+    };
+  }
+
+  function lastBlock(raw: string): string {
+    return raw.trim().split('\n\n').at(-1) ?? '';
+  }
+
+  it('sends stream.auth_expired and closes the admin, operator and ride streams at expiresAt', async () => {
+    const { server, createSessionFor } = await createStreamFixture({
+      sseKeepAliveMs: 0,
+      auth: expiringAuth({ 'Bearer admin': 60, 'Bearer rider1': 60, 'Bearer driver1': 60 }),
+    });
+    const sessionId = await createSessionFor('Bearer rider1');
+
+    const streams = {
+      admin: await open(server, '/v1/admin/events/stream', 'Bearer admin'),
+      operator: await open(server, '/v1/operator/events/stream', 'Bearer driver1'),
+      ride: await open(server, `/v1/checkout/sessions/${sessionId}/stream`, 'Bearer rider1'),
+    };
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    for (const [name, stream] of Object.entries(streams)) {
+      expect(stream.ended(), `${name} must still be open before expiry`).toBe(false);
+    }
+
+    for (const [name, stream] of Object.entries(streams)) {
+      expect(await stream.closedByServer(), `${name} must be closed by the server`).toBe(true);
+      const block = lastBlock(stream.raw());
+      expect(block, name).toContain('event: stream.auth_expired\n');
+      // No SSE id line: the client keeps its last real event id for Last-Event-ID replay.
+      expect(block.startsWith('event: '), name).toBe(true);
+      const data = JSON.parse(block.split('\ndata: ')[1] ?? '{}') as KinetikStreamEvent;
+      expect(data.type).toBe('stream.auth_expired');
+      expect(data.tenantId).toBe(tenantId);
+      expect(data.sessionId).toBe(name === 'ride' ? sessionId : '*');
+      expect(data.data).toEqual({
+        reason: 'expired',
+        expiresAt: new Date(NOW_MS + 60).toISOString(),
+      });
+    }
+    expect(streams.admin.raw()).toContain('event: tenant.snapshot\n');
+    expect(streams.ride.raw()).toContain('event: session.snapshot\n');
+  });
+
+  it('delivers nothing after the expiry and never publishes the frame on the event bus', async () => {
+    const { server, eventBus, createSessionFor } = await createStreamFixture({
+      sseKeepAliveMs: 0,
+      auth: expiringAuth({ 'Bearer admin': 40 }),
+    });
+    const published: string[] = [];
+    eventBus.subscribeTenant(tenantId, (event) => published.push(event.type));
+    const admin = await open(server, '/v1/admin/events/stream', 'Bearer admin');
+    expect(await admin.closedByServer()).toBe(true);
+
+    await createSessionFor('Bearer rider1');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(admin.raw()).not.toContain('event: session.created');
+    expect(published).toEqual(['session.created']);
+  });
+
+  it('keeps streams without expiresAt open and clears the expiry timer on disconnect', async () => {
+    const { server } = await createStreamFixture({
+      sseKeepAliveMs: 0,
+      auth: expiringAuth({ 'Bearer driver1': 60_000 }),
+    });
+    const forever = await open(server, '/v1/admin/events/stream', 'Bearer admin');
+
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    try {
+      const expiring = await open(server, '/v1/operator/events/stream', 'Bearer driver1');
+      const expiryCall = setTimeoutSpy.mock.results.find(
+        (_, index) => setTimeoutSpy.mock.calls[index]?.[1] === 60_000,
+      );
+      expect(expiryCall).toBeDefined();
+      expiring.abort();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(clearTimeoutSpy.mock.calls.some(([handle]) => handle === expiryCall?.value)).toBe(
+        true,
+      );
+    } finally {
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(forever.ended()).toBe(false);
+    expect(await forever.closedByServer(20)).toBe(false);
+    expect(forever.raw()).not.toContain('stream.auth_expired');
+  });
+
+  it('closes with reason "revoked" when revalidateStreamAuth returns false or throws', async () => {
+    for (const failure of ['false', 'throw'] as const) {
+      const calls: string[] = [];
+      let valid = true;
+      const { server, createSessionFor } = await createStreamFixture({
+        sseKeepAliveMs: 0,
+        streamAuthRecheckSeconds: 0.02,
+        revalidateStreamAuth: (auth) => {
+          calls.push(auth.userId);
+          if (valid) {
+            return true;
+          }
+          if (failure === 'throw') {
+            throw new Error('identity provider down');
+          }
+          return false;
+        },
+      });
+      const sessionId = await createSessionFor('Bearer rider1');
+      const admin = await open(server, '/v1/admin/events/stream', 'Bearer admin');
+      const ride = await open(server, `/v1/checkout/sessions/${sessionId}/stream`, 'Bearer rider1');
+
+      await new Promise((resolve) => setTimeout(resolve, 70));
+      expect(calls).toContain('u_admin');
+      expect(calls).toContain('u_rider_1');
+      expect(admin.ended()).toBe(false);
+      expect(ride.ended()).toBe(false);
+
+      valid = false;
+      for (const stream of [admin, ride]) {
+        expect(await stream.closedByServer(), failure).toBe(true);
+        const block = lastBlock(stream.raw());
+        expect(block).toContain('event: stream.auth_expired\n');
+        expect(block).toContain('"data":{"reason":"revoked"}');
+      }
+      const callsAfterClose = calls.length;
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(calls.length).toBe(callsAfterClose);
+    }
+  });
+
+  it('runs no recheck timer unless both revalidateStreamAuth and streamAuthRecheckSeconds are set', async () => {
+    const revalidateStreamAuth = vi.fn(() => false);
+    const { server } = await createStreamFixture({ sseKeepAliveMs: 0, revalidateStreamAuth });
+    const admin = await open(server, '/v1/admin/events/stream', 'Bearer admin');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(revalidateStreamAuth).not.toHaveBeenCalled();
+    expect(await admin.closedByServer(20)).toBe(false);
+
+    for (const value of [0, -5, Number.NaN]) {
+      await expect(
+        createStreamFixture({ revalidateStreamAuth, streamAuthRecheckSeconds: value }),
+      ).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
+    }
+  });
+});

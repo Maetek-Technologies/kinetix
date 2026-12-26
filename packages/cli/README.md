@@ -7,7 +7,7 @@ Agent-first CLI, declarative manifest schema (`kinetik.config.json`), multi-plat
 Every command (except `kinetik mcp`, which speaks JSON-RPC 2.0 over stdio) supports `--json` to emit pure machine-readable JSON to stdout:
 
 ```bash
-kinetik init [--name <name>] [--force] [--json]               # infers namespace from package.json
+kinetik init [--name <name>] [--force] [--json]               # infers namespace from package.json, creates the config/* domain directories
 kinetik tokens build [--out <dir>] [--targets css,json,ts,swiftui,compose,svg] [--json]
 kinetik generate screen <name> [--targets web,desktop,mobile] [--out <dir>] [--screens-dir <dir>] [--force] [--json]
 kinetik validate [--config <path>] [--strict] [--file <path> --kind config|product|ruleset|workflow|screen] [--json]
@@ -16,6 +16,10 @@ kinetik replay (--input <path> | --url <api> --token <token> --session <id> [--a
 kinetik reconcile --url <api> --token <admin> [--tenant <id>] [--dry-run] [--max-age-hours <n>] [--hold-warning-hours <n>] [--limit <n>] [--json]
 kinetik mcp [--api-url <url>] [--token <token>] [--tenant <id>]
 ```
+
+- `validate`: a missing domain directory is a `DOMAIN_DIR_MISSING` warning (fails `--strict`); an empty one is a `DOMAIN_DIR_EMPTY` entry in `notes` (never fails). The summary line reads `Valid`, `Failed (strict): N/M files valid, K warnings`, or `Invalid`. Unknown `Kinetik.*` / `Kinetik<Name>` screen components fail with `UNKNOWN_COMPONENT`; a `RECALCULATE_FINAL_QUOTE` transition with `allowOperatorMetrics` whose `payloadSchema` has none of `actualDistanceMiles`, `actualDurationMinutes`, `actualMetrics` warns with `OPERATOR_METRICS_PAYLOAD_KEYS`.
+- `simulate --chaos`: events accept an optional ISO `timestamp` that advances the simulated clock (never backwards). Invalid input prints `Chaos not run: invalid input` with `path: message` lines; JSON carries `stage` and `invariants.evaluated`.
+- `simulate --invariants` / `--candidate`: an invalid scenario is an `INVALID_SCENARIO` violation (`regression.invalidScenarios` for `--candidate`) with `ok: false`; the rest are still evaluated and `scenariosEvaluated` counts only valid scenarios.
 
 ## Built-in MCP Server (`kinetik mcp`)
 
@@ -38,12 +42,12 @@ kinetik mcp --api-url https://api.example.com --token "$KINETIK_API_TOKEN" --ten
 - `kinetik_list_tokens` (`prefix?`) — Lists canonical W3C tokens, CSS variables, brand palette, and target presets.
 - `kinetik_list_components` (`category?`) — Lists verified `@maetek/kinetik-ui` adaptive primitives and commerce components.
 - `kinetik_get_archetype_rules` (`target?`) — Returns enforceable layout archetype rules and reference screens.
-- `kinetik_validate_screen` (`screen` | `screenPath`) — Validates a screen archetype definition inline or from disk.
+- `kinetik_validate_screen` (`screen` | `screenPath`) — Validates a screen archetype definition inline or from disk, including `UNKNOWN_COMPONENT` for `Kinetik.*` names that are not in the component taxonomy.
 - `kinetik_validate_domain` (`kind`, `document` | `documentPath`, `registeredCustomEffects?`) — Validates `config`, `product`, `ruleset`, `workflow`, or `screen` JSON with structured issue paths, preserving workflow graph error codes (including `REFUND_PAYLOAD_AMOUNT_KEY`).
 - `kinetik_simulate_pricing` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `cart`, `environment?`) — Runs deterministic in-process `evaluatePricing()`.
 - `kinetik_simulate_workflow` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `workflow` | `workflowPath`, `cart`, `environment?`, `registeredCustomEffects?`, `session?`, `events?`, `includeTraces?`) — Runs pricing + checkout workflow transitions (`validateProductInputs` cross-validation including `serviceTiers`, `ASSIGN_OPERATOR`/`UNASSIGN_OPERATOR` effect execution mirroring server behavior, early no-show wait window checks for `APPLY_CANCELLATION_POLICY` with `onEarlyNoShow: 'reject'`, blocks workflow transitions with `ok: false` when `quote.eligible` is `false` while retaining `quote.trace`, omits `quote.trace` on eligible quotes including workflow failures unless `includeTraces: true`, and orders `error` and `workflowRun` before `quote` on step failures). `kinetik simulate --chaos` also enforces the two-part charge ledger invariant.
 - `kinetik_replay_pricing` (`session` | `sessionPath`, `quote` | `quotePath`, `product` | `productPath`, `pinnedRuleSet` | `pinnedRuleSetPath`, `candidateRuleSet?` | `candidateRuleSetPath?`) — Replays a session quote against its pinned ruleset and optionally diffs a candidate ruleset.
-- `kinetik_check_rule_invariants` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `scenarios` | `scenariosPath`, `options?`, `includeTraces?`, `includeLineItems?`) — Checks `validateProductInputs` cross-validation, non-negative totals, line-item sum equality, eligibility, bounds, and monotonicity (`includeTraces` and `includeLineItems` default to `false` on passing scenarios, returning `lineItemCount` instead).
+- `kinetik_check_rule_invariants` (`product` | `productPath`, `ruleSet` | `ruleSetPath`, `scenarios` | `scenariosPath`, `options?`, `includeTraces?`, `includeLineItems?`) — Checks `validateProductInputs` cross-validation, non-negative totals, line-item sum equality, eligibility, bounds, and monotonicity (`includeTraces` and `includeLineItems` default to `false` on passing scenarios, returning `lineItemCount` instead). An invalid scenario is reported as an `INVALID_SCENARIO` violation while the remaining scenarios are still evaluated.
 
 ### Read-Only Live Tools (4)
 

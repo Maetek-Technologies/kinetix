@@ -34,75 +34,95 @@ export const WorkflowEffectSchema = z.object({
 
 export type WorkflowEffect = z.infer<typeof WorkflowEffectSchema>;
 
-const BuiltInEffectParamsSchemas: Partial<Record<WorkflowEffectType, z.ZodType>> = {
-  CREATE_PAYMENT_HOLD: z
-    .object({
-      holdBufferPercent: z.number().finite().min(0).max(500).optional(),
-      autoProvisionCustomer: z.boolean().optional(),
-    })
-    .strict(),
-  CAPTURE_PAYMENT: z
-    .object({
-      autoProvisionCustomer: z.boolean().optional(),
-    })
-    .strict(),
-  COLLECT_PAYMENT_SHORTFALL: z
-    .object({
-      onFailure: z.enum(['fail', 'record_shortfall']).optional(),
-      onRequiresAction: z.enum(['wait', 'record_shortfall']).optional(),
-      requiresActionTimeoutSeconds: z.number().finite().positive().optional(),
-      autoProvisionCustomer: z.boolean().optional(),
-    })
-    .strict(),
-  RELEASE_PAYMENT_HOLD: z
-    .object({
-      reason: z.string().min(1).optional(),
-    })
-    .strict(),
-  APPLY_CANCELLATION_POLICY: z
-    .object({
-      mode: z.enum(['cancel', 'no_show']).optional(),
-      chargeActors: z.array(WorkflowActorRoleSchema).optional(),
-      referenceState: z.string().min(1).optional(),
-      freeWindowSeconds: z.number().int().min(0).optional(),
-      feeMinor: z.number().int().min(0).optional(),
-      noShowFeeMinor: z.number().int().min(0).optional(),
-      noShowWaitSeconds: z.number().int().min(0).optional(),
-      onEarlyNoShow: z.enum(['release', 'reject']).optional(),
-      waitTimeSource: z.enum(['server', 'client_bounded']).optional(),
-      maxClockDriftSeconds: z.number().int().min(0).max(300).optional(),
-      reason: z.string().min(1).optional(),
-    })
-    .strict(),
-  REFUND_PAYMENT: z
-    .object({
-      amountMinor: z.number().int().positive().optional(),
-      reason: z.string().min(1).optional(),
-    })
-    .strict(),
-  ASSIGN_OPERATOR: z
-    .object({
-      operatorId: z.string().min(1).optional(),
-      allowReassign: z.boolean().optional(),
-    })
-    .strict(),
-  UNASSIGN_OPERATOR: z.object({}).strict(),
-  RECALCULATE_FINAL_QUOTE: z
-    .object({
-      allowOperatorMetrics: z.boolean().optional(),
-      enforceEligibility: z.boolean().optional(),
-      metadata: z.record(z.string(), z.unknown()).optional(),
-    })
-    .strict(),
-  RESERVE_INVENTORY: z
-    .object({
-      ttlSeconds: z.number().int().min(0).optional(),
-      slotStart: z.string().min(1).optional(),
-    })
-    .strict(),
-  RELEASE_INVENTORY: z.object({}).strict(),
-  COMMIT_INVENTORY: z.object({}).strict(),
-};
+const BuiltInEffectParamsSchemas: Partial<Record<WorkflowEffectType, z.ZodObject<z.ZodRawShape>>> =
+  {
+    CREATE_PAYMENT_HOLD: z
+      .object({
+        holdBufferPercent: z.number().finite().min(0).max(500).optional(),
+        autoProvisionCustomer: z.boolean().optional(),
+      })
+      .strict(),
+    CAPTURE_PAYMENT: z
+      .object({
+        autoProvisionCustomer: z.boolean().optional(),
+      })
+      .strict(),
+    COLLECT_PAYMENT_SHORTFALL: z
+      .object({
+        onFailure: z.enum(['fail', 'record_shortfall']).optional(),
+        onRequiresAction: z.enum(['wait', 'record_shortfall']).optional(),
+        requiresActionTimeoutSeconds: z.number().finite().positive().optional(),
+        autoProvisionCustomer: z.boolean().optional(),
+      })
+      .strict(),
+    RELEASE_PAYMENT_HOLD: z
+      .object({
+        reason: z.string().min(1).optional(),
+      })
+      .strict(),
+    APPLY_CANCELLATION_POLICY: z
+      .object({
+        mode: z.enum(['cancel', 'no_show']).optional(),
+        chargeActors: z.array(WorkflowActorRoleSchema).optional(),
+        referenceState: z.string().min(1).optional(),
+        freeWindowSeconds: z.number().int().min(0).optional(),
+        feeMinor: z.number().int().min(0).optional(),
+        noShowFeeMinor: z.number().int().min(0).optional(),
+        noShowWaitSeconds: z.number().int().min(0).optional(),
+        onEarlyNoShow: z.enum(['release', 'reject']).optional(),
+        waitTimeSource: z.enum(['server', 'client_bounded']).optional(),
+        maxClockDriftSeconds: z.number().int().min(0).max(300).optional(),
+        reason: z.string().min(1).optional(),
+      })
+      .strict(),
+    REFUND_PAYMENT: z
+      .object({
+        amountMinor: z.number().int().positive().optional(),
+        reason: z.string().min(1).optional(),
+      })
+      .strict(),
+    ASSIGN_OPERATOR: z
+      .object({
+        operatorId: z.string().min(1).optional(),
+        allowReassign: z.boolean().optional(),
+      })
+      .strict(),
+    UNASSIGN_OPERATOR: z.object({}).strict(),
+    RECALCULATE_FINAL_QUOTE: z
+      .object({
+        allowOperatorMetrics: z.boolean().optional(),
+        enforceEligibility: z.boolean().optional(),
+        metadata: z.record(z.string(), z.unknown()).optional(),
+      })
+      .strict(),
+    RESERVE_INVENTORY: z
+      .object({
+        ttlSeconds: z.number().int().min(0).optional(),
+        slotStart: z.string().min(1).optional(),
+      })
+      .strict(),
+    RELEASE_INVENTORY: z.object({}).strict(),
+    COMMIT_INVENTORY: z.object({}).strict(),
+  };
+
+/**
+ * Param keys accepted by a closed built-in effect, or `undefined` for the open effect types
+ * (`EMIT_DISPATCH_EVENT`, `SEND_NOTIFICATION`, `CUSTOM`), whose params are not validated.
+ * An empty array means the effect accepts no params.
+ */
+export function getBuiltInEffectParamKeys(type: WorkflowEffectType): string[] | undefined {
+  const schema = Object.hasOwn(BuiltInEffectParamsSchemas, type)
+    ? BuiltInEffectParamsSchemas[type]
+    : undefined;
+  return schema ? Object.keys(schema.shape) : undefined;
+}
+
+function describeAllowedEffectParams(type: WorkflowEffectType): string {
+  const keys = getBuiltInEffectParamKeys(type) ?? [];
+  return keys.length > 0
+    ? `Allowed params: ${keys.join(', ')}.`
+    : `Effect "${type}" accepts no params.`;
+}
 
 function validateWorkflowEffects(
   effects: WorkflowEffect[] | undefined,
@@ -140,7 +160,7 @@ function validateWorkflowEffects(
               issues.push({
                 path: `${effectPath}.params.${String(key)}`,
                 code: 'INVALID_EFFECT_PARAMS',
-                message: `Effect "${effect.type}" has unrecognized param "${String(key)}"`,
+                message: `Effect "${effect.type}" has unrecognized param "${String(key)}". ${describeAllowedEffectParams(effect.type)}`,
               });
             }
           } else {
@@ -235,6 +255,14 @@ export interface WorkflowGraphIssue {
   code: string;
 }
 
+export interface ValidateWorkflowGraphOptions {
+  /**
+   * `'publish'` (default) runs every rule. `'structural'` skips the publish-time rules, for
+   * re-checking a workflow version that is already stored.
+   */
+  rules?: 'publish' | 'structural';
+}
+
 function transitionHasAssignOperator(
   workflow: { states: Record<string, WorkflowStateNode> },
   transition: WorkflowTransition,
@@ -253,7 +281,133 @@ export const AMBIGUOUS_REFUND_PAYLOAD_KEYS = [
   'refundMinor',
 ] as const;
 
-function transitionHasRefundPayment(
+/** Payload key `REFUND_PAYMENT` reads a partial refund amount from. */
+export const REFUND_AMOUNT_PAYLOAD_KEY = 'refundAmountMinor';
+
+/**
+ * Payload keys `RECALCULATE_FINAL_QUOTE` reads metered usage from. Any other name is ignored and
+ * the customer is charged the estimate.
+ */
+export const OPERATOR_METRICS_PAYLOAD_KEYS = [
+  'actualDistanceMiles',
+  'actualDurationMinutes',
+  'actualMetrics',
+] as const;
+
+const AMBIGUOUS_REFUND_PAYLOAD_KEY_SET: ReadonlySet<string> = new Set(
+  AMBIGUOUS_REFUND_PAYLOAD_KEYS,
+);
+
+function declaresNumericType(property: unknown): boolean {
+  if (typeof property !== 'object' || property === null) {
+    return false;
+  }
+  const type = (property as { type?: unknown }).type;
+  const types = Array.isArray(type) ? type : [type];
+  return types.some((entry) => entry === 'number' || entry === 'integer');
+}
+
+/**
+ * Publish-time rule: a transition that invokes REFUND_PAYMENT must not take a number in its
+ * payload unless it also declares `refundAmountMinor`, because any other amount is ignored and
+ * the whole charge is refunded.
+ */
+function collectRefundPayloadIssues(
+  workflow: { states: Record<string, WorkflowStateNode> },
+  stateKey: string,
+  transitionIndex: number,
+  transition: WorkflowTransition,
+  issues: WorkflowGraphIssue[],
+): void {
+  if (!transitionHasRefundPayment(workflow, transition)) {
+    return;
+  }
+  const properties = transition.payloadSchema?.properties;
+  if (!properties || Object.hasOwn(properties, REFUND_AMOUNT_PAYLOAD_KEY)) {
+    return;
+  }
+  for (const badKey of Object.keys(properties)) {
+    if (AMBIGUOUS_REFUND_PAYLOAD_KEY_SET.has(badKey) || declaresNumericType(properties[badKey])) {
+      issues.push({
+        path: `states.${stateKey}.transitions[${transitionIndex}].payloadSchema.properties.${badKey}`,
+        code: 'REFUND_PAYLOAD_AMOUNT_KEY',
+        message: `Transition "${transition.event}" invokes REFUND_PAYMENT and declares payloadSchema property "${badKey}", which is ignored at runtime and would issue a full refund. Use "refundAmountMinor" instead.`,
+      });
+    }
+  }
+}
+
+/**
+ * Issues from the publish-time rules only (currently `REFUND_PAYLOAD_AMOUNT_KEY`). Stored
+ * workflow versions are not rejected for these, so use this to report versions that were stored
+ * before a rule existed.
+ */
+export function auditWorkflowPublishRules(workflow: {
+  states: Record<string, WorkflowStateNode>;
+}): WorkflowGraphIssue[] {
+  const issues: WorkflowGraphIssue[] = [];
+  for (const key of Object.keys(workflow.states)) {
+    const transitions = workflow.states[key]?.transitions ?? [];
+    for (let i = 0; i < transitions.length; i += 1) {
+      const transition = transitions[i];
+      if (transition) {
+        collectRefundPayloadIssues(workflow, key, i, transition, issues);
+      }
+    }
+  }
+  return issues;
+}
+
+/**
+ * Non-fatal warnings for transitions that run `RECALCULATE_FINAL_QUOTE` with
+ * `allowOperatorMetrics: true` (in the transition's effects, the source state's onExitEffects or
+ * the target state's onEnterEffects) and declare a payloadSchema with none of
+ * `OPERATOR_METRICS_PAYLOAD_KEYS`: whatever the operator reports there is ignored.
+ */
+export function findOperatorMetricsPayloadWarnings(workflow: {
+  states: Record<string, WorkflowStateNode>;
+}): WorkflowGraphIssue[] {
+  const warnings: WorkflowGraphIssue[] = [];
+  const allowsOperatorMetrics = (effects: WorkflowEffect[] | undefined): boolean =>
+    Boolean(
+      effects?.some(
+        (effect) =>
+          effect.type === 'RECALCULATE_FINAL_QUOTE' && effect.params?.allowOperatorMetrics === true,
+      ),
+    );
+  for (const key of Object.keys(workflow.states)) {
+    const node = workflow.states[key];
+    const transitions = node?.transitions ?? [];
+    for (let i = 0; i < transitions.length; i += 1) {
+      const transition = transitions[i];
+      const properties = transition?.payloadSchema?.properties;
+      if (!transition || !properties) {
+        continue;
+      }
+      const targetNode = Object.hasOwn(workflow.states, transition.target)
+        ? workflow.states[transition.target]
+        : undefined;
+      if (
+        !allowsOperatorMetrics(transition.effects) &&
+        !allowsOperatorMetrics(node?.onExitEffects) &&
+        !allowsOperatorMetrics(targetNode?.onEnterEffects)
+      ) {
+        continue;
+      }
+      if (OPERATOR_METRICS_PAYLOAD_KEYS.some((name) => Object.hasOwn(properties, name))) {
+        continue;
+      }
+      warnings.push({
+        path: `states.${key}.transitions[${i}].payloadSchema.properties`,
+        code: 'OPERATOR_METRICS_PAYLOAD_KEYS',
+        message: `Transition "${transition.event}" runs RECALCULATE_FINAL_QUOTE with allowOperatorMetrics but its payloadSchema declares none of ${OPERATOR_METRICS_PAYLOAD_KEYS.join(', ')}. Metered usage under any other name is ignored and the estimate is charged.`,
+      });
+    }
+  }
+  return warnings;
+}
+
+export function transitionHasRefundPayment(
   workflow: { states: Record<string, WorkflowStateNode> },
   transition: WorkflowTransition,
 ): boolean {
@@ -268,7 +422,11 @@ function transitionHasRefundPayment(
 }
 
 /**
- * Validates structural invariants of a checkout workflow state graph:
+ * Validates a checkout workflow state graph. Rules 1-10 are structural and always run. Rule 11 is
+ * a publish-time rule: it runs by default, and is skipped with `{ rules: 'structural' }`, which is
+ * how an already stored workflow version is re-checked so that a rule added later cannot stop the
+ * sessions that use it (see `auditWorkflowPublishRules`).
+ *
  * 1. initialState exists in states
  * 2. each states record key matches its node.id
  * 3. every transition target exists in states
@@ -279,12 +437,17 @@ function transitionHasRefundPayment(
  * 8. every non-terminal state can reach at least one terminal state (reverse BFS)
  * 9. built-in effect params match their strict schemas across onEnterEffects, onExitEffects, and transitions
  * 10. APPLY_CANCELLATION_POLICY.params.referenceState (when provided) exists in states
- * 11. transitions invoking REFUND_PAYMENT (directly or via target onEnterEffects) do not declare ambiguous amount keys without refundAmountMinor
+ * 11. transitions invoking REFUND_PAYMENT (directly or via target onEnterEffects) do not declare a
+ *     number/integer payload property (or one of AMBIGUOUS_REFUND_PAYLOAD_KEYS) without refundAmountMinor
  */
-export function validateWorkflowGraph(workflow: {
-  initialState: string;
-  states: Record<string, WorkflowStateNode>;
-}): WorkflowGraphIssue[] {
+export function validateWorkflowGraph(
+  workflow: {
+    initialState: string;
+    states: Record<string, WorkflowStateNode>;
+  },
+  options: ValidateWorkflowGraphOptions = {},
+): WorkflowGraphIssue[] {
+  const includePublishRules = options.rules !== 'structural';
   const issues: WorkflowGraphIssue[] = [];
   const stateKeys = Object.keys(workflow.states);
 
@@ -409,19 +572,8 @@ export function validateWorkflowGraph(workflow: {
         workflow.states,
         issues,
       );
-      if (transitionHasRefundPayment(workflow, transition)) {
-        const properties = transition.payloadSchema?.properties;
-        if (properties && !Object.hasOwn(properties, 'refundAmountMinor')) {
-          for (const badKey of AMBIGUOUS_REFUND_PAYLOAD_KEYS) {
-            if (Object.hasOwn(properties, badKey)) {
-              issues.push({
-                path: `states.${key}.transitions[${i}].payloadSchema.properties.${badKey}`,
-                code: 'REFUND_PAYLOAD_AMOUNT_KEY',
-                message: `Transition "${transition.event}" invokes REFUND_PAYMENT and declares payloadSchema property "${badKey}", which is ignored at runtime and would issue a full refund. Use "refundAmountMinor" instead.`,
-              });
-            }
-          }
-        }
+      if (includePublishRules) {
+        collectRefundPayloadIssues(workflow, key, i, transition, issues);
       }
       if (!Object.hasOwn(workflow.states, transition.target)) {
         issues.push({
@@ -521,22 +673,22 @@ export function validateWorkflowGraph(workflow: {
   return issues;
 }
 
-export const CheckoutWorkflowSchema = z
-  .object({
-    id: z.string().min(1),
-    tenantId: z.string().min(1),
-    name: z.string().min(1),
-    version: z.number().int().positive().default(1),
-    initialState: z.string().min(1),
-    initialContextSchema: JsonSchemaObjectSchema.optional(),
-    states: z.record(z.string(), WorkflowStateNodeSchema),
-    metadata: z.record(z.string(), z.unknown()).optional(),
-    createdAt: z.string().min(1).optional(),
-    createdBy: z.string().min(1).optional(),
-  })
-  .superRefine((workflow, ctx) => {
-    const issues = validateWorkflowGraph(workflow);
-    for (const issue of issues) {
+const CheckoutWorkflowObjectSchema = z.object({
+  id: z.string().min(1),
+  tenantId: z.string().min(1),
+  name: z.string().min(1),
+  version: z.number().int().positive().default(1),
+  initialState: z.string().min(1),
+  initialContextSchema: JsonSchemaObjectSchema.optional(),
+  states: z.record(z.string(), WorkflowStateNodeSchema),
+  metadata: z.record(z.string(), z.unknown()).optional(),
+  createdAt: z.string().min(1).optional(),
+  createdBy: z.string().min(1).optional(),
+});
+
+function refineWorkflowGraph(rules: 'publish' | 'structural') {
+  return (workflow: z.infer<typeof CheckoutWorkflowObjectSchema>, ctx: z.RefinementCtx): void => {
+    for (const issue of validateWorkflowGraph(workflow, { rules })) {
       ctx.addIssue({
         code: 'custom',
         path: issue.path.split('.'),
@@ -544,7 +696,20 @@ export const CheckoutWorkflowSchema = z
         params: { kinetikCode: issue.code },
       });
     }
-  });
+  };
+}
+
+export const CheckoutWorkflowSchema = CheckoutWorkflowObjectSchema.superRefine(
+  refineWorkflowGraph('publish'),
+);
+
+/**
+ * Same shape as `CheckoutWorkflowSchema`, checked with the structural rules only. For workflow
+ * versions read back from storage: they were accepted when published and stay usable.
+ */
+export const StoredCheckoutWorkflowSchema = CheckoutWorkflowObjectSchema.superRefine(
+  refineWorkflowGraph('structural'),
+);
 
 export type CheckoutWorkflow = z.infer<typeof CheckoutWorkflowSchema>;
 
@@ -584,6 +749,7 @@ export const RESERVED_CONTEXT_KEYS = [
   'capturedAmountMinor',
   'refundedAmountMinor',
   'cancellationFeeMinor',
+  'cancellationFeeBasis',
   'paymentShortfallMinor',
   'currency',
   'quotedSubtotalMinor',

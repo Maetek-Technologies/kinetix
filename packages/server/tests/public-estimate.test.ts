@@ -371,3 +371,176 @@ describe('POST /v1/quotes/estimate', () => {
     expect(authRes.status).toBe(404);
   });
 });
+
+describe('publicCatalog: GET /v1/catalog/products/:slug without sign-in (rideshare-test-5 #145)', () => {
+  const PUBLIC_PRODUCT = {
+    id: 'prod_ride',
+    tenantId: TENANT,
+    slug: 'metroride-standard',
+    name: 'MetroRide Standard',
+    archetype: 'on_demand_service',
+    baseCurrency: 'USD',
+    inputSchema: rideProduct.inputSchema,
+    fulfillmentConfig: {
+      requiresOriginDestination: true,
+      serviceTiers: [
+        { code: 'standard', label: 'Standard', capacity: 4 },
+        { code: 'xl', label: 'XL', capacity: 6 },
+      ],
+    },
+  };
+
+  async function seedInternals(storage: Awaited<ReturnType<typeof createEstimateEnv>>['storage']) {
+    await storage.saveProduct(
+      TENANT,
+      validateProduct({
+        ...rideProduct,
+        description: undefined,
+        defaultWorkflowId: 'wf_secret',
+        metadata: { internalNote: 'margin 40%' },
+        updatedBy: 'u_admin',
+        updatedAt: '2026-12-22T08:00:00Z',
+        fulfillmentConfig: {
+          ...rideProduct.fulfillmentConfig,
+          serviceTiers: [
+            { code: 'standard', label: 'Standard', capacity: 4, metadata: { costCenter: 'cc_1' } },
+            { code: 'xl', label: 'XL', capacity: 6 },
+          ],
+          cancellationPolicy: { freeWindowSeconds: 120, feeMinor: 500 },
+        },
+      }),
+      { allowAutoIncrement: true },
+    );
+  }
+
+  it('stays 401 without credentials by default', async () => {
+    const { server } = await createEstimateEnv();
+    const res = await server.app.request('/v1/catalog/products/metroride-standard', {
+      headers: { 'X-Kinetik-Tenant': TENANT },
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it('returns only the public parts of a product to anonymous callers when enabled', async () => {
+    const { server, storage } = await createEstimateEnv({ publicCatalog: true });
+    await seedInternals(storage);
+
+    const res = await server.app.request('/v1/catalog/products/metroride-standard', {
+      headers: { 'X-Kinetik-Tenant': TENANT },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { ok: boolean; data: Record<string, unknown> };
+    expect(body).toEqual({
+      ok: true,
+      data: { product: PUBLIC_PRODUCT, workflow: null, inventory: null },
+    });
+    const raw = JSON.stringify(body);
+    for (const secret of [
+      'wf_secret',
+      'rs_ride',
+      'margin',
+      'cc_1',
+      'cancellationPolicy',
+      'updatedBy',
+      'requiresOperatorMatch',
+      '"version"',
+    ]) {
+      expect(raw, `must not expose ${secret}`).not.toContain(secret);
+    }
+  });
+
+  it('resolves the tenant from the header, ?tenantId= or a default, and answers 400 MISSING_TENANT otherwise', async () => {
+    const { server } = await createEstimateEnv({ publicCatalog: true });
+    const viaQuery = await server.app.request(
+      `/v1/catalog/products/metroride-standard?tenantId=${TENANT}`,
+    );
+    expect(viaQuery.status).toBe(200);
+
+    const missing = await server.app.request('/v1/catalog/products/metroride-standard');
+    expect(missing.status).toBe(400);
+    expect(((await missing.json()) as { error: { code: string } }).error.code).toBe(
+      'MISSING_TENANT',
+    );
+
+    const otherTenant = await server.app.request('/v1/catalog/products/metroride-standard', {
+      headers: { 'X-Kinetik-Tenant': 'tnt_unknown' },
+    });
+    expect(otherTenant.status).toBe(404);
+
+    const { server: withDefault } = await createEstimateEnv({
+      publicCatalog: { defaultTenantId: TENANT },
+    });
+    expect((await withDefault.app.request('/v1/catalog/products/metroride-standard')).status).toBe(
+      200,
+    );
+
+    const { server: sharedDefault } = await createEstimateEnv({
+      publicCatalog: true,
+      publicEstimates: { defaultTenantId: TENANT },
+    });
+    expect(
+      (await sharedDefault.app.request('/v1/catalog/products/metroride-standard')).status,
+    ).toBe(200);
+  });
+
+  it('hides inactive and unknown products and keeps every other route behind auth', async () => {
+    const { server, storage } = await createEstimateEnv({ publicCatalog: true });
+    await storage.saveProduct(
+      TENANT,
+      validateProduct({ ...rideProduct, id: 'prod_off', slug: 'retired', active: false }),
+    );
+    for (const slug of ['retired', 'nope']) {
+      const res = await server.app.request(`/v1/catalog/products/${slug}`, {
+        headers: { 'X-Kinetik-Tenant': TENANT },
+      });
+      expect(res.status).toBe(404);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe(
+        'PRODUCT_NOT_FOUND',
+      );
+    }
+    for (const [method, path] of [
+      ['GET', '/v1/admin/products'],
+      ['GET', '/v1/checkout/sessions'],
+      ['POST', '/v1/catalog/products/metroride-standard'],
+      ['GET', '/v1/catalog/products'],
+    ] as const) {
+      const res = await server.app.request(path, {
+        method,
+        headers: { 'X-Kinetik-Tenant': TENANT },
+      });
+      expect([401, 404], `${method} ${path}`).toContain(res.status);
+      expect(res.status === 404 && path.startsWith('/v1/admin')).toBe(false);
+    }
+    expect(
+      (
+        await server.app.request('/v1/admin/products', {
+          headers: { 'X-Kinetik-Tenant': TENANT },
+        })
+      ).status,
+    ).toBe(401);
+  });
+
+  it('keeps the full authenticated response and still answers 401 for a bad token', async () => {
+    const { server, storage } = await createEstimateEnv({ publicCatalog: true });
+    await seedInternals(storage);
+
+    const signedIn = await server.app.request('/v1/catalog/products/metroride-standard', {
+      headers: { Authorization: 'Bearer alice' },
+    });
+    expect(signedIn.status).toBe(200);
+    const full = (
+      (await signedIn.json()) as {
+        data: { product: Record<string, unknown>; workflow: unknown; inventory: unknown };
+      }
+    ).data;
+    expect(full.product.defaultRuleSetId).toBe('rs_ride');
+    expect(full.product.defaultWorkflowId).toBe('wf_secret');
+    expect(full.product.metadata).toEqual({ internalNote: 'margin 40%' });
+    expect(Object.keys(full)).toEqual(['product', 'workflow', 'inventory']);
+
+    const badToken = await server.app.request('/v1/catalog/products/metroride-standard', {
+      headers: { Authorization: 'Bearer expired', 'X-Kinetik-Tenant': TENANT },
+    });
+    expect(badToken.status).toBe(401);
+  });
+});

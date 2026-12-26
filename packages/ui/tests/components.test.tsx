@@ -309,6 +309,48 @@ describe('@maetek/kinetik-ui components', () => {
     expect(screen.getByRole('alert').textContent).not.toContain('PICKUP_OUT_OF_GEOFENCE');
   });
 
+  it('DynamicProductConfigurator hideSubmit omits the built-in button while an external form button still submits', () => {
+    const onSubmit = vi.fn();
+    const initialValues = {
+      origin: { lat: 37.7749, lng: -122.4194 },
+      destination: { lat: 37.7897, lng: -122.4014 },
+      vehicleTier: 'standard',
+      passengerCount: 1,
+    };
+    const { rerender } = render(
+      <DynamicProductConfigurator product={rideProduct} initialValues={initialValues} />,
+    );
+    // Without onSubmit the built-in button is still drawn (Studio's ProductBuilder relies on it).
+    expect(screen.getByRole('button', { name: 'Continue' })).toBeDefined();
+
+    rerender(
+      <>
+        <DynamicProductConfigurator
+          product={rideProduct}
+          initialValues={initialValues}
+          onSubmit={onSubmit}
+          submitLabel="Get Quote"
+          hideSubmit
+          formId="ride-config-form"
+        />
+        <button type="submit" form="ride-config-form">
+          Book now
+        </button>
+      </>,
+    );
+    expect(screen.queryByRole('button', { name: 'Get Quote' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Continue' })).toBeNull();
+    const form = document.querySelector(
+      '[data-kinetik-component="dynamic-product-configurator"]',
+    ) as HTMLFormElement;
+    expect(form.id).toBe('ride-config-form');
+    expect(form.querySelector('button[type="submit"]')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Book now' }));
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(onSubmit.mock.calls[0]?.[0]).toMatchObject({ passengerCount: 1 });
+  });
+
   it('DynamicProductConfigurator renders customFieldComponents matched by key, widget, or format and leaves unpicked coordinates undefined', () => {
     const onSubmit = vi.fn();
     const observedInitialValues: Record<string, unknown> = {};

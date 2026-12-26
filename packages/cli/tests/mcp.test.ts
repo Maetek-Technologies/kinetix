@@ -1545,4 +1545,104 @@ describe('kinetik mcp server', () => {
     );
     expect(payload.issues.every((i) => i.code !== 'custom')).toBe(true);
   });
+
+  it('rejects unknown Kinetik.* component names in kinetik_validate_screen with a suggestion', () => {
+    const screen = {
+      id: 'home',
+      title: 'Home',
+      target: 'web',
+      patterns: ['responsive_breakpoints'],
+    };
+    const call = (components: string[]) =>
+      handleMcpRequest({
+        jsonrpc: '2.0',
+        id: 900,
+        method: 'tools/call',
+        params: {
+          name: 'kinetik_validate_screen',
+          arguments: { screen: { ...screen, components } },
+        },
+      });
+
+    const bad = call(['Kinetik.Page', 'Kinetik.Pagee']);
+    expect((bad?.result as { isError?: boolean }).isError).toBe(true);
+    const badPayload = parseToolText(bad) as {
+      valid: boolean;
+      issues: Array<{ code: string; path: string; message: string }>;
+    };
+    expect(badPayload.valid).toBe(false);
+    expect(badPayload.issues).toHaveLength(1);
+    expect(badPayload.issues[0]?.code).toBe('UNKNOWN_COMPONENT');
+    expect(badPayload.issues[0]?.path).toBe('components.1');
+    expect(badPayload.issues[0]?.message).toContain('Did you mean "Kinetik.Page"?');
+
+    // Every taxonomy name passes, as do both TargetProvider spellings and app-owned names.
+    const good = call([
+      ...KINETIK_UI_TAXONOMY.map((entry) => entry.name),
+      'Kinetik.TargetProvider',
+      'KinetikTargetProvider',
+      'RiderMap',
+    ]);
+    expect((good?.result as { isError?: boolean }).isError).not.toBe(true);
+    expect(parseToolText(good).valid).toBe(true);
+  });
+
+  it('reports an invalid scenario as INVALID_SCENARIO in kinetik_check_rule_invariants and still evaluates the rest', () => {
+    const res = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 901,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_check_rule_invariants',
+        arguments: {
+          product: sampleProduct,
+          ruleSet: sampleRuleSet,
+          scenarios: [
+            { id: 'ok_1', cart: { inputs: { qty: 2 } } },
+            { id: 'missing_required', cart: { inputs: {} } },
+            'not-an-object',
+            { id: 'ok_2', cart: { inputs: { qty: 3 } } },
+          ],
+          options: {
+            monotonicity: [
+              { lowerScenarioId: 'ok_1', higherScenarioId: 'ok_2' },
+              { lowerScenarioId: 'missing_required', higherScenarioId: 'ok_2' },
+            ],
+          },
+        },
+      },
+    });
+    expect((res?.result as { isError?: boolean }).isError).toBe(true);
+    const payload = parseToolText(res) as {
+      ok: boolean;
+      error?: unknown;
+      invariants: {
+        ok: boolean;
+        scenariosEvaluated: number;
+        violations: Array<{ code: string; scenarioId: string; message: string }>;
+        results: Array<{ scenarioId: string; totalMinor: number }>;
+      };
+    };
+    expect(payload.ok).toBe(false);
+    expect(payload.error).toBeUndefined();
+    expect(payload.invariants.scenariosEvaluated).toBe(2);
+    expect(payload.invariants.results.map((r) => r.scenarioId)).toEqual(['ok_1', 'ok_2']);
+    expect(payload.invariants.violations.map((v) => `${v.code}:${v.scenarioId}`)).toEqual([
+      'INVALID_SCENARIO:missing_required',
+      'INVALID_SCENARIO:scenarios[2]',
+    ]);
+
+    // A top-level value that is not an array still fails as a whole.
+    const notArray = handleMcpRequest({
+      jsonrpc: '2.0',
+      id: 902,
+      method: 'tools/call',
+      params: {
+        name: 'kinetik_check_rule_invariants',
+        arguments: { product: sampleProduct, ruleSet: sampleRuleSet, scenarios: { nope: true } },
+      },
+    });
+    expect((notArray?.result as { isError?: boolean }).isError).toBe(true);
+    expect(parseToolText(notArray).invariants).toBeUndefined();
+  });
 });

@@ -1481,7 +1481,7 @@ describe('offline command queue sync', () => {
     expect((await operator.getSession(ride.id)).session.currentState).toBe('Completed');
   });
 
-  it('keeps NO_SHOW in queue for retry on NO_SHOW_WAIT_NOT_ELAPSED when no later transition exists for that session', async () => {
+  it('drops a refused NO_SHOW and never re-sends it when no later transition exists for that session', async () => {
     const { operator, createMatchedRide } = await createNoShowRideHarness();
     const ride = await createMatchedRide();
 
@@ -1509,18 +1509,26 @@ describe('offline command queue sync', () => {
 
     expect(result.flushed).toBe(1);
     expect(result.flushedCommands.map((c) => c.idempotencyKey)).toEqual(['idem_ns_only_arrive']);
-    expect(result.dropped).toEqual([]);
-    expect(result.remaining).toBe(1);
-    expect(result.error).toContain('wait window');
+    expect(result.dropped).toHaveLength(1);
+    expect(result.dropped[0]?.command.idempotencyKey).toBe('idem_ns_only_reject');
+    expect(result.dropped[0]?.code).toBe('NO_SHOW_WAIT_NOT_ELAPSED');
+    expect(result.dropped[0]?.message).toContain('wait window');
+    expect(result.remaining).toBe(0);
+    expect(result.error).toBeUndefined();
+    expect(await queue.list()).toEqual([]);
 
-    const queued = await queue.list();
-    expect(queued).toHaveLength(1);
-    expect(queued[0]?.idempotencyKey).toBe('idem_ns_only_reject');
-    expect(queued[0]?.attempts).toBe(1);
-    expect(queued[0]?.lastError).toContain('wait window');
+    // A later sync must not fire the refused no-show by itself.
+    const dispatchSpy = vi.spyOn(operator, 'dispatchEvent');
+    const second = await flushOfflineQueue(queue, operator);
+    expect(second.flushed).toBe(0);
+    expect(second.dropped).toEqual([]);
+    expect(second.remaining).toBe(0);
+    expect(dispatchSpy).not.toHaveBeenCalled();
+    dispatchSpy.mockRestore();
+    expect((await operator.getSession(ride.id)).session.currentState).toBe('Arrived');
   });
 
-  it('preserves trailing telemetry for the deferred session on NO_SHOW_WAIT_NOT_ELAPSED while continuing to flush other sessions', async () => {
+  it('sends queued telemetry of the same session in the same flush after a refused NO_SHOW', async () => {
     const { operator, createMatchedRide } = await createNoShowRideHarness();
     const rideA = await createMatchedRide();
     const rideB = await createMatchedRide();
@@ -1564,20 +1572,19 @@ describe('offline command queue sync', () => {
 
     const result = await flushOfflineQueue(queue, operator);
 
-    expect(result.flushed).toBe(2);
+    expect(result.flushed).toBe(3);
     expect(result.flushedCommands.map((c) => c.idempotencyKey)).toEqual([
       'idem_ns_def_a_arrive',
+      'idem_ns_def_a_gps',
       'idem_ns_def_b_start',
     ]);
-    expect(result.dropped).toEqual([]);
-    expect(result.remaining).toBe(2);
-    expect(result.error).toContain('wait window');
-
-    const queued = await queue.list();
-    expect(queued.map((c) => [c.idempotencyKey, c.attempts])).toEqual([
-      ['idem_ns_def_a_reject', 1],
-      ['idem_ns_def_a_gps', 0],
+    expect(result.dropped.map((entry) => [entry.command.idempotencyKey, entry.code])).toEqual([
+      ['idem_ns_def_a_reject', 'NO_SHOW_WAIT_NOT_ELAPSED'],
     ]);
+    expect(result.remaining).toBe(0);
+    expect(result.error).toBeUndefined();
+    expect(await queue.list()).toEqual([]);
+    expect((await operator.getSession(rideA.id)).session.currentState).toBe('Arrived');
     expect((await operator.getSession(rideB.id)).session.currentState).toBe('InProgress');
   });
 });

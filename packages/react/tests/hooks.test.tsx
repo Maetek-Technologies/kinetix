@@ -375,6 +375,38 @@ describe('@maetek/kinetik-react hooks', () => {
     });
   });
 
+  it('refreshes session.metadata and revision when a back-office tag arrives as session.metadata_updated', async () => {
+    const { adminClient, customerClient, wrapper } = await createTestEnv();
+    const { quote } = await customerClient.createQuote({
+      productSlug: 'metroride-standard',
+      inputs: { origin: PICKUP, destination: DROPOFF, vehicleTier: 'standard' },
+      environment: { geofences: { downtown: GEOFENCE } },
+    });
+    const { session } = await customerClient.createSession({ quoteId: quote.id });
+    const seen: string[] = [];
+    const { result } = renderHook(
+      () => useCheckoutSession(session.id, { onEvent: (event) => seen.push(event.type) }),
+      { wrapper },
+    );
+    await waitFor(() => {
+      expect(result.current.connectionState).toBe('open');
+      expect(result.current.session?.id).toBe(session.id);
+    });
+    const revisionBefore = result.current.session?.revision ?? 0;
+
+    await act(async () => {
+      await adminClient.admin.updateSessionMetadata(session.id, { metadata: { vip: true } });
+    });
+
+    await waitFor(() => {
+      expect(seen).toContain('session.metadata_updated');
+      expect(result.current.session?.metadata).toEqual({ vip: true });
+      expect(result.current.session?.revision).toBe(revisionBefore + 1);
+    });
+    expect(result.current.session?.currentState).toBe('Quote');
+    expect(result.current.error).toBeNull();
+  });
+
   it('exposes a payment that needs 3-D Secure, and follows it when a webhook completes it', async () => {
     const { customerClient, payments, wrapper } = await createTestEnv();
     const { quote } = await customerClient.createQuote({

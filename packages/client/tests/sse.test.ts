@@ -447,3 +447,87 @@ describe('subscribeToSessionStream idle watchdog', () => {
     expect(tenantStates).toEqual(['connecting', 'open', 'closed']);
   });
 });
+
+describe('reconnect after the server ends a stream with stream.auth_expired', () => {
+  it('asks the token getter again, keeps the last real event id and delivers the notice', async () => {
+    const encoder = new TextEncoder();
+    const seen: Array<{ authorization: string | null; lastEventId: string | null }> = [];
+    const received: KinetikStreamEvent[] = [];
+    const states: StreamConnectionState[] = [];
+    let tokenCalls = 0;
+    let fetchCalls = 0;
+    let finish: (() => void) | null = null;
+    const secondOpen = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+
+    const notice: KinetikStreamEvent = {
+      id: 'evt_notice',
+      type: 'stream.auth_expired',
+      tenantId: 'tnt_test',
+      sessionId: '*',
+      timestamp: '2026-12-24T16:00:00Z',
+      data: { reason: 'expired' },
+    };
+
+    const fetchImpl: FetchLike = async (_input, init) => {
+      fetchCalls += 1;
+      const attempt = fetchCalls;
+      const headers = new Headers(init?.headers);
+      seen.push({
+        authorization: headers.get('Authorization'),
+        lastEventId: headers.get('Last-Event-ID'),
+      });
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (attempt === 1) {
+            controller.enqueue(encoder.encode(makeSnapshotFrame('evt_real_7', 'Searching')));
+            // Stream-level frame: no SSE id line, then the server closes.
+            controller.enqueue(
+              encoder.encode(`event: ${notice.type}\ndata: ${JSON.stringify(notice)}\n\n`),
+            );
+            controller.close();
+            return;
+          }
+          controller.enqueue(encoder.encode(makeSnapshotFrame('evt_real_8', 'Assigned')));
+          finish?.();
+          init?.signal?.addEventListener('abort', () => controller.close(), { once: true });
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    };
+
+    const client = createKinetikClient({
+      baseUrl: 'http://kinetik.test',
+      fetch: fetchImpl,
+      getAuthToken: () => {
+        tokenCalls += 1;
+        return `token_${tokenCalls}`;
+      },
+    });
+    const subscription = client.subscribeTenantEvents({
+      initialRetryDelayMs: 5,
+      onEvent: (event) => received.push(event),
+      onStateChange: (state) => states.push(state),
+    });
+
+    await secondOpen;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    subscription.close();
+    await subscription.done;
+
+    expect(seen).toEqual([
+      { authorization: 'Bearer token_1', lastEventId: null },
+      { authorization: 'Bearer token_2', lastEventId: 'evt_real_7' },
+    ]);
+    expect(received.map((event) => event.type)).toEqual([
+      'session.snapshot',
+      'stream.auth_expired',
+      'session.snapshot',
+    ]);
+    expect(states).toEqual(['connecting', 'open', 'reconnecting', 'open', 'closed']);
+  });
+});

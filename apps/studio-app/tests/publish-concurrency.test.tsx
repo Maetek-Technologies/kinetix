@@ -14,7 +14,9 @@ import { App, STUDIO_STORAGE_KEY } from '../src/App';
 import {
   buildRebasePlan,
   classifyRebaseArtifact,
+  describeRuleSetMergeConflict,
   detectPublishConflicts,
+  mergeRuleSet,
   stripAuditAndVersion,
 } from '../src/utils/publish-diff';
 
@@ -439,7 +441,7 @@ describe('Studio optimistic concurrency on publish', () => {
     expect(noDiffWhenReordered[0]?.diffLines).toEqual(['version: local v1 vs remote v2']);
   });
 
-  it('requires explicit manual choice on overlapping RuleSet conflict before rebasing local edits onto server v2', async () => {
+  it('merges a locally added rule with a server-side ruleset rename without asking, and publishes both against server v2', async () => {
     const adminClient = await createInProcessAdminClient();
     const publishDefinitionsSpy = vi.spyOn(adminClient.admin, 'publishDefinitions');
 
@@ -460,28 +462,27 @@ describe('Studio optimistic concurrency on publish', () => {
       expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
     });
 
+    // Local added a rule, the server renamed the ruleset: nothing overlaps, so nothing to choose.
     const rebaseBtn = screen.getByRole('button', {
       name: 'Rebase My Changes onto Latest Versions',
     }) as HTMLButtonElement;
-    // Both local and remote edited RuleSet -> Rebase stays disabled until explicit choice
-    expect(rebaseBtn.disabled).toBe(true);
-
-    // Choose "Keep My Version (overwrite server v2)"
-    fireEvent.click(screen.getByLabelText('Keep My Version (overwrite server v2)'));
     expect(rebaseBtn.disabled).toBe(false);
+    expect(screen.getByTestId('publish-conflict-banner').textContent).toContain(
+      'nothing to choose',
+    );
+    expect(screen.queryByLabelText('Keep My Version (overwrite server v2)')).toBeNull();
+    expect(screen.queryByLabelText('Take Server Version (v2)')).toBeNull();
 
     fireEvent.click(rebaseBtn);
     await waitFor(() => {
       expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
-      const status = screen.getByTestId('publish-status').textContent ?? '';
-      expect(status).toContain('kept local');
-      expect(status).not.toContain('cleanly');
+      expect(screen.getByTestId('publish-status').textContent).toContain('merged by rule');
     });
 
     // Local added rule is preserved intact after rebase
     expect(screen.getByTestId('rule-sandbox').textContent).toContain('rule_custom_');
 
-    // Subsequent publish uses expectedVersion: 2 and advances to v3
+    // Subsequent publish uses expectedVersion: 2, carries both changes, and advances to v3
     fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
     await waitFor(() => {
       expect(screen.getByTestId('publish-status').textContent).toContain('(v3)');
@@ -489,14 +490,58 @@ describe('Studio optimistic concurrency on publish', () => {
     expect(publishDefinitionsSpy).toHaveBeenLastCalledWith(
       expect.objectContaining({
         ruleSet: {
-          ruleSet: expect.objectContaining({ version: 2 }),
+          ruleSet: expect.objectContaining({ version: 2, name: 'Server RuleSet v2' }),
           options: { expectedVersion: 2 },
         },
       }),
     );
     const [serverRuleSet] = await adminClient.admin.listRuleSets();
     expect(serverRuleSet?.version).toBe(3);
+    expect(serverRuleSet?.name).toBe('Server RuleSet v2');
     expect(serverRuleSet?.rules.some((r) => r.id.startsWith('rule_custom_'))).toBe(true);
+  });
+
+  it('keeps both price changes when two people edit different rules of the same ruleset (no prompt)', async () => {
+    const adminClient = await createInProcessAdminClient();
+    const [remoteRuleSet] = await adminClient.admin.listRuleSets();
+    if (!remoteRuleSet) {
+      throw new Error('Expected remoteRuleSet to exist');
+    }
+    // Colleague changes the peak surge factor on the server.
+    await adminClient.admin.upsertRuleSet(withPeakSurgeFactor(remoteRuleSet, 1.5), {
+      expectedVersion: remoteRuleSet.version,
+    });
+
+    // I remove the platinum discount locally.
+    render(<App initialTab="rules" publishClient={adminClient} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Edit mod_platinum_discount' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Delete mod_platinum_discount' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('publish-conflict-banner')).toBeTruthy();
+    });
+
+    const banner = screen.getByTestId('publish-conflict-banner').textContent ?? '';
+    expect(banner).toContain('rule mod_peak_surge: took server change');
+    expect(banner).toContain('rule mod_platinum_discount: deleted locally');
+    expect(document.querySelector('[data-testid^="rebase-merge-choice-"]')).toBeNull();
+    const rebaseBtn = screen.getByRole('button', {
+      name: 'Rebase My Changes onto Latest Versions',
+    }) as HTMLButtonElement;
+    expect(rebaseBtn.disabled).toBe(false);
+    fireEvent.click(rebaseBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('publish-status').textContent).toContain('(v3)');
+    });
+    const [serverRuleSet] = await adminClient.admin.listRuleSets();
+    expect(serverRuleSet?.version).toBe(3);
+    expect(serverRuleSet ? getPeakSurgeFactor(serverRuleSet) : undefined).toBe(1.5);
+    expect(serverRuleSet?.rules.some((r) => r.id === 'mod_platinum_discount')).toBe(false);
   });
 
   it('Copy My Changes (JSON) writes workspace JSON to clipboard and falls back to inline textarea when unavailable', async () => {
@@ -880,6 +925,274 @@ describe('Studio 3-way rebase classification and conflict resolution', () => {
     expect(noBasePlan[0]?.resolution).toBe('manual_required');
   });
 
+  describe('mergeRuleSet (3-way merge by rule id)', () => {
+    const base: RuleSet = { ...metrorideRuleSet, version: 1 };
+    const ids = (ruleSet: RuleSet) => ruleSet.rules.map((rule) => rule.id);
+    const editRule = (
+      ruleSet: RuleSet,
+      ruleId: string,
+      patch: Partial<RuleSet['rules'][number]>,
+    ): RuleSet => ({
+      ...ruleSet,
+      rules: ruleSet.rules.map((rule) =>
+        rule.id === ruleId ? ({ ...rule, ...patch } as RuleSet['rules'][number]) : rule,
+      ),
+    });
+    const withoutRule = (ruleSet: RuleSet, ruleId: string): RuleSet => ({
+      ...ruleSet,
+      rules: ruleSet.rules.filter((rule) => rule.id !== ruleId),
+    });
+    const newRule = (id: string, name = id): RuleSet['rules'][number] => ({
+      ...(base.rules.find((rule) => rule.id === 'fee_booking') as RuleSet['rules'][number]),
+      id,
+      name,
+    });
+    const asRemote = (ruleSet: RuleSet): RuleSet => ({
+      ...ruleSet,
+      version: 2,
+      createdAt: '2026-12-25T00:00:00Z',
+      createdBy: 'colleague',
+    });
+    const merge = (
+      local: RuleSet,
+      remote: RuleSet,
+      choices?: Record<string, 'local' | 'remote'>,
+    ) => {
+      const result = mergeRuleSet(base, local, remote, choices);
+      if (!result) {
+        throw new Error('Expected a merge result');
+      }
+      return result;
+    };
+
+    it('takes rules changed on one side only from that side and publishes against the remote version', () => {
+      const local = editRule(base, 'base_standard', { name: 'Start price (mine)' });
+      const remote = asRemote(editRule(base, 'fee_booking', { name: 'Booking fee (colleague)' }));
+      const result = merge(local, remote);
+
+      expect(result.conflicts).toEqual([]);
+      expect(result.unresolved).toEqual([]);
+      expect(result.merged.version).toBe(2);
+      expect(result.merged.createdBy).toBe('colleague');
+      expect(result.merged.rules.find((r) => r.id === 'base_standard')?.name).toBe(
+        'Start price (mine)',
+      );
+      expect(result.merged.rules.find((r) => r.id === 'fee_booking')?.name).toBe(
+        'Booking fee (colleague)',
+      );
+      expect(ids(result.merged)).toEqual(ids(base));
+      expect(result.autoMerged).toEqual(
+        expect.arrayContaining([
+          'rule base_standard: kept local change',
+          'rule fee_booking: took server change',
+        ]),
+      );
+      // Inputs are not mutated
+      expect(base.rules.find((r) => r.id === 'base_standard')?.name).not.toBe('Start price (mine)');
+    });
+
+    it('adds rules added on either side, keeping server order and placing local additions after their local predecessor', () => {
+      const localRules = [...base.rules];
+      localRules.splice(1, 0, newRule('rule_local_new'));
+      const local = { ...base, rules: localRules };
+      const remote = asRemote({ ...base, rules: [...base.rules, newRule('rule_remote_new')] });
+      const result = merge(local, remote);
+
+      expect(result.conflicts).toEqual([]);
+      const expected = [...ids(base), 'rule_remote_new'];
+      expected.splice(1, 0, 'rule_local_new');
+      expect(ids(result.merged)).toEqual(expected);
+    });
+
+    it('deletes rules deleted on one side and untouched on the other', () => {
+      const local = withoutRule(base, 'mod_platinum_discount');
+      const remote = asRemote(withoutRule(base, 'mod_min_fare_xl'));
+      const result = merge(local, remote);
+
+      expect(result.conflicts).toEqual([]);
+      expect(ids(result.merged)).toEqual(
+        ids(base).filter((id) => id !== 'mod_platinum_discount' && id !== 'mod_min_fare_xl'),
+      );
+    });
+
+    it('takes an identical change made on both sides once, without a conflict', () => {
+      const local = editRule(withoutRule(base, 'mod_min_fare_xl'), 'fee_booking', { name: 'Same' });
+      const remote = asRemote(
+        editRule(withoutRule(base, 'mod_min_fare_xl'), 'fee_booking', { name: 'Same' }),
+      );
+      const result = merge(local, remote);
+      expect(result.conflicts).toEqual([]);
+      expect(result.merged.rules.find((r) => r.id === 'fee_booking')?.name).toBe('Same');
+      expect(ids(result.merged)).not.toContain('mod_min_fare_xl');
+    });
+
+    it('asks per rule when the same rule changed differently on both sides, and applies the choice to that rule only', () => {
+      const local = editRule(
+        editRule(base, 'mod_peak_surge', { name: 'Surge (mine)' }),
+        'base_standard',
+        { name: 'Start price (mine)' },
+      );
+      const remote = asRemote(
+        editRule(editRule(base, 'mod_peak_surge', { name: 'Surge (colleague)' }), 'fee_booking', {
+          name: 'Booking fee (colleague)',
+        }),
+      );
+
+      const pending = merge(local, remote);
+      expect(pending.conflicts.map((c) => [c.key, c.kind, c.reason])).toEqual([
+        ['rule:mod_peak_surge', 'rule', 'both_modified'],
+      ]);
+      expect(pending.unresolved).toEqual(['rule:mod_peak_surge']);
+      expect(describeRuleSetMergeConflict(pending.conflicts[0] as never)).toBe(
+        'Rule mod_peak_surge: changed differently locally and on the server',
+      );
+
+      const mine = merge(local, remote, { 'rule:mod_peak_surge': 'local' });
+      expect(mine.unresolved).toEqual([]);
+      expect(mine.merged.rules.find((r) => r.id === 'mod_peak_surge')?.name).toBe('Surge (mine)');
+      const theirs = merge(local, remote, { 'rule:mod_peak_surge': 'remote' });
+      expect(theirs.merged.rules.find((r) => r.id === 'mod_peak_surge')?.name).toBe(
+        'Surge (colleague)',
+      );
+      // The non-overlapping edits survive either choice.
+      for (const result of [mine, theirs]) {
+        expect(result.merged.rules.find((r) => r.id === 'base_standard')?.name).toBe(
+          'Start price (mine)',
+        );
+        expect(result.merged.rules.find((r) => r.id === 'fee_booking')?.name).toBe(
+          'Booking fee (colleague)',
+        );
+      }
+    });
+
+    it('asks when a rule is changed on one side and deleted on the other, in both directions', () => {
+      const localEdited = editRule(base, 'mod_peak_surge', { name: 'Surge (mine)' });
+      const remoteDeleted = asRemote(withoutRule(base, 'mod_peak_surge'));
+      const a = merge(localEdited, remoteDeleted);
+      expect(a.conflicts.map((c) => [c.key, c.reason])).toEqual([
+        ['rule:mod_peak_surge', 'local_modified_remote_deleted'],
+      ]);
+      expect(
+        ids(merge(localEdited, remoteDeleted, { 'rule:mod_peak_surge': 'remote' }).merged),
+      ).not.toContain('mod_peak_surge');
+      const keptMine = merge(localEdited, remoteDeleted, { 'rule:mod_peak_surge': 'local' }).merged;
+      expect(keptMine.rules.find((r) => r.id === 'mod_peak_surge')?.name).toBe('Surge (mine)');
+      // Kept after its local predecessor, not appended at the end
+      expect(ids(keptMine)).toEqual(ids(base));
+
+      const localDeleted = withoutRule(base, 'mod_peak_surge');
+      const remoteEdited = asRemote(
+        editRule(base, 'mod_peak_surge', { name: 'Surge (colleague)' }),
+      );
+      const b = merge(localDeleted, remoteEdited);
+      expect(b.conflicts.map((c) => [c.key, c.reason])).toEqual([
+        ['rule:mod_peak_surge', 'local_deleted_remote_modified'],
+      ]);
+      expect(
+        ids(merge(localDeleted, remoteEdited, { 'rule:mod_peak_surge': 'local' }).merged),
+      ).not.toContain('mod_peak_surge');
+    });
+
+    it('asks when both sides add the same rule id with different content', () => {
+      const local = { ...base, rules: [...base.rules, newRule('rule_same_id', 'Mine')] };
+      const remote = asRemote({
+        ...base,
+        rules: [...base.rules, newRule('rule_same_id', 'Theirs')],
+      });
+      const result = merge(local, remote);
+      expect(result.conflicts.map((c) => [c.key, c.reason])).toEqual([
+        ['rule:rule_same_id', 'both_added'],
+      ]);
+    });
+
+    it('merges ruleset-level fields one by one and asks only for a field changed differently on both sides', () => {
+      const local = { ...base, name: 'Mine', metadata: { owner: 'me' } };
+      const remoteOther = asRemote({ ...base, roundingMode: 'half_up' as const });
+      const clean = merge(local, remoteOther);
+      expect(clean.conflicts).toEqual([]);
+      expect(clean.merged.name).toBe('Mine');
+      expect(clean.merged.metadata).toEqual({ owner: 'me' });
+      expect(clean.merged.roundingMode).toBe('half_up');
+
+      const remoteSame = asRemote({ ...base, name: 'Theirs' });
+      const pending = merge(local, remoteSame);
+      expect(pending.conflicts.map((c) => [c.key, c.kind])).toEqual([['field:name', 'field']]);
+      expect(merge(local, remoteSame, { 'field:name': 'local' }).merged.name).toBe('Mine');
+      expect(merge(local, remoteSame, { 'field:name': 'remote' }).merged.name).toBe('Theirs');
+      expect(merge(local, remoteSame, { 'field:name': 'remote' }).merged.metadata).toEqual({
+        owner: 'me',
+      });
+    });
+
+    it('keeps a local-only reorder, and asks when both sides reorder differently', () => {
+      const reversed = { ...base, rules: [...base.rules].reverse() };
+      const remoteEdit = asRemote(
+        editRule(base, 'fee_booking', { name: 'Booking fee (colleague)' }),
+      );
+      const kept = merge(reversed, remoteEdit);
+      expect(kept.conflicts).toEqual([]);
+      expect(ids(kept.merged)).toEqual(ids(reversed));
+      expect(kept.merged.rules.find((r) => r.id === 'fee_booking')?.name).toBe(
+        'Booking fee (colleague)',
+      );
+
+      const rotated = asRemote({
+        ...base,
+        rules: [...base.rules.slice(1), base.rules[0] as never],
+      });
+      const both = merge(reversed, rotated);
+      expect(both.conflicts.map((c) => [c.key, c.reason])).toEqual([['order', 'both_reordered']]);
+      expect(ids(merge(reversed, rotated, { order: 'local' }).merged)).toEqual(ids(reversed));
+      expect(ids(merge(reversed, rotated, { order: 'remote' }).merged)).toEqual(ids(rotated));
+    });
+
+    it('buildRebasePlan uses merge_rules for a ruleset changed on both sides and keeps whole-artifact choices elsewhere', () => {
+      const baseProduct = { ...metrorideStandardProduct, version: 1, description: 'A' };
+      const baseWorkflow = { ...metrorideWorkflow, version: 1 };
+      const local = editRule(base, 'base_standard', { name: 'Start price (mine)' });
+      const remote = asRemote(editRule(base, 'fee_booking', { name: 'Booking fee (colleague)' }));
+      const localProduct = { ...baseProduct, description: 'B' };
+      const remoteProduct = { ...baseProduct, description: 'C', version: 2 };
+      const conflicts = detectPublishConflicts(
+        [localProduct],
+        local,
+        baseWorkflow,
+        [remoteProduct],
+        [remote],
+        [baseWorkflow],
+      );
+      const remoteWorkspace = {
+        products: [remoteProduct],
+        ruleSets: [remote],
+        workflows: [baseWorkflow],
+      };
+      const localWorkspace = { products: [localProduct], ruleSet: local, workflow: baseWorkflow };
+
+      const plan = buildRebasePlan(
+        localWorkspace,
+        remoteWorkspace,
+        { products: [baseProduct], ruleSet: base, workflow: baseWorkflow },
+        conflicts,
+      );
+      const rulePlan = plan.find((item) => item.kind === 'ruleSet');
+      expect(rulePlan?.resolution).toBe('merge_rules');
+      expect(rulePlan?.ruleSetMerge?.conflicts).toEqual([]);
+      expect(rulePlan?.ruleSetMerge?.merged.version).toBe(2);
+      // Products changed on both sides still need a whole-artifact choice.
+      expect(plan.find((item) => item.kind === 'product')?.resolution).toBe('manual_required');
+
+      // Without a baseline the ruleset also falls back to the whole-artifact choice.
+      const noBase = buildRebasePlan(localWorkspace, remoteWorkspace, null, conflicts);
+      expect(noBase.find((item) => item.kind === 'ruleSet')?.resolution).toBe('manual_required');
+      expect(noBase.find((item) => item.kind === 'ruleSet')?.ruleSetMerge).toBeUndefined();
+    });
+
+    it('returns null for duplicate rule ids so callers fall back to a whole-ruleset choice', () => {
+      const dup = { ...base, rules: [...base.rules, base.rules[0] as never] };
+      expect(mergeRuleSet(base, dup, asRemote(base))).toBeNull();
+    });
+  });
+
   it('MetroRide scenario: auto-adopts untouched server RuleSet v2 (1.5x) while keeping local product description ("B")', async () => {
     const restoreStorage = ensureLocalStorage();
     try {
@@ -962,7 +1275,7 @@ describe('Studio 3-way rebase classification and conflict resolution', () => {
     }
   });
 
-  it('true conflict: Take Server Version adopts colleague edits and updates baseline so later remote edits auto-adopt', async () => {
+  it('true conflict: asks only for the rule changed on both sides, and taking the server rule updates the baseline so later remote edits auto-adopt', async () => {
     const restoreStorage = ensureLocalStorage();
     try {
       const adminClient = await createInProcessAdminClient();
@@ -978,8 +1291,10 @@ describe('Studio 3-way rebase classification and conflict resolution', () => {
         { expectedVersion: remoteRuleSet.version },
       );
 
+      // Local deletes the very rule the colleague changed.
       render(<App initialTab="rules" publishClient={adminClient} />);
-      fireEvent.click(screen.getByRole('button', { name: '+ Add Rule' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Edit mod_peak_surge' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Delete mod_peak_surge' }));
       fireEvent.click(screen.getByRole('button', { name: 'Publish to Server' }));
 
       await waitFor(() => {
@@ -990,16 +1305,25 @@ describe('Studio 3-way rebase classification and conflict resolution', () => {
         name: 'Rebase My Changes onto Latest Versions',
       }) as HTMLButtonElement;
       expect(rebaseBtn.disabled).toBe(true);
+      // One prompt, for that rule only; the rename merges by itself and there is no whole-ruleset choice.
+      expect(document.querySelectorAll('[data-testid^="rebase-merge-choice-"]')).toHaveLength(1);
+      expect(screen.getByTestId('rebase-merge-choice-rule:mod_peak_surge').textContent).toContain(
+        'deleted locally, changed on the server',
+      );
+      expect(screen.getByTestId('publish-conflict-banner').textContent).toContain(
+        'name: took server change',
+      );
+      expect(screen.queryByLabelText('Take Server Version (v2)')).toBeNull();
 
-      fireEvent.click(screen.getByLabelText('Take Server Version (v2)'));
+      fireEvent.click(screen.getByLabelText('rule:mod_peak_surge: take server version'));
       expect(rebaseBtn.disabled).toBe(false);
 
       fireEvent.click(rebaseBtn);
       await waitFor(() => {
         expect(screen.queryByTestId('publish-conflict-banner')).toBeNull();
-        expect(screen.getByTestId('publish-status').textContent).toContain('adopted server');
+        expect(screen.getByTestId('publish-status').textContent).toContain('merged by rule');
       });
-      expect(screen.getByTestId('rule-sandbox').textContent).not.toContain('rule_custom_');
+      expect(screen.getByRole('button', { name: 'Edit mod_peak_surge' })).toBeTruthy();
 
       // Colleague now publishes RuleSet v3 -> because baseWorkspace updated to v2 on rebase, it auto-adopts!
       await adminClient.admin.upsertRuleSet(

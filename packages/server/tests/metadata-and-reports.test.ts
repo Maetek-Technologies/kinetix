@@ -5,6 +5,7 @@ import {
 } from '@maetek/kinetik-adapter-memory';
 import {
   type CheckoutSession,
+  type KinetikStreamEvent,
   type SessionMetadata,
   type SessionSummaryReport,
   validateProduct,
@@ -136,7 +137,7 @@ async function setupMetadataServer(options?: {
     return { quoteId, res: s };
   }
 
-  return { server, storage, req, createQuotedSession };
+  return { server, storage, eventBus, req, createQuotedSession };
 }
 
 describe('resolveSessionMetadata hook & PATCH /v1/admin/sessions/:sessionId/metadata', () => {
@@ -374,7 +375,7 @@ describe('resolveSessionMetadata hook & PATCH /v1/admin/sessions/:sessionId/meta
     }
   });
 
-  it('preserves pendingTransition and latestTelemetry in storage while stripping pendingTransition and sanitizing telemetry in response', async () => {
+  it('refuses to tag a session with a pendingTransition (409) and preserves latestTelemetry in storage while sanitizing it in the response', async () => {
     const { storage, req, createQuotedSession } = await setupMetadataServer({
       operatorSessionAccess: 'assigned_only',
     });
@@ -410,25 +411,37 @@ describe('resolveSessionMetadata hook & PATCH /v1/admin/sessions/:sessionId/meta
         coordinates: { lat: 37.7749, lng: -122.4194 },
       },
     };
-    await storage.saveSession(TENANT, {
+    const withPending = {
       ...session,
       pendingTransition,
       latestTelemetry: unassignedTelemetry,
       revision: 5,
-    });
+    };
+    await storage.saveSession(TENANT, withPending);
 
+    const refused = await req('admin', 'PATCH', `/v1/admin/sessions/${session.id}/metadata`, {
+      metadata: { reviewed: true },
+    });
+    expect(refused.status).toBe(409);
+    expect(refused.json.error).toMatchObject({
+      code: 'SESSION_TRANSITION_IN_PROGRESS',
+      details: { event: 'PAY' },
+    });
+    expect(await storage.getSessionById(TENANT, session.id)).toEqual(withPending);
+
+    // Once the transition is gone the tag is accepted and telemetry stays untouched in storage.
+    const { pendingTransition: _finished, ...settled } = withPending;
+    await storage.saveSession(TENANT, settled);
     const patched = await req('admin', 'PATCH', `/v1/admin/sessions/${session.id}/metadata`, {
       metadata: { reviewed: true },
     });
     expect(patched.status).toBe(200);
     const responseSession = (patched.json.data as { session: CheckoutSession }).session;
     expect(responseSession.metadata).toEqual({ reviewed: true });
-    expect(responseSession.pendingTransition).toBeUndefined();
     expect(responseSession.latestTelemetry).toBeUndefined();
     expect(responseSession.revision).toBe(6);
 
     const stored = await storage.getSessionById(TENANT, session.id);
-    expect(stored?.pendingTransition).toEqual(pendingTransition);
     expect(stored?.latestTelemetry).toEqual(unassignedTelemetry);
     expect(stored?.metadata).toEqual({ reviewed: true });
     expect(stored?.revision).toBe(6);
@@ -468,5 +481,127 @@ describe('resolveSessionMetadata hook & PATCH /v1/admin/sessions/:sessionId/meta
     expect((conflicted.json.error as { code: string }).code).toBe('SESSION_CONFLICT');
     // 1 initial attempt + 3 CAS retries
     expect(attempts).toBe(4);
+  });
+
+  it('publishes session.metadata_updated with who changed which keys, and nothing when the write fails', async () => {
+    const { storage, eventBus, req, createQuotedSession } = await setupMetadataServer();
+    const created = await createQuotedSession('admin', { metadata: { env: 'staging', keep: 1 } });
+    const session = (created.res.json.data as { session: CheckoutSession }).session;
+    const tenantEvents: KinetikStreamEvent[] = [];
+    const sessionEvents: KinetikStreamEvent[] = [];
+    eventBus.subscribeTenant(TENANT, (event) => tenantEvents.push(event));
+    eventBus.subscribe(TENANT, session.id, (event) => sessionEvents.push(event));
+
+    const merged = await req('admin', 'PATCH', `/v1/admin/sessions/${session.id}/metadata`, {
+      metadata: { env: 'prod', keep: 1, flagged: true, missing: null },
+    });
+    expect(merged.status).toBe(200);
+    expect(tenantEvents).toHaveLength(1);
+    expect(sessionEvents).toEqual(tenantEvents);
+    expect(tenantEvents[0]).toMatchObject({
+      type: 'session.metadata_updated',
+      tenantId: TENANT,
+      sessionId: session.id,
+      data: {
+        metadata: { env: 'prod', keep: 1, flagged: true },
+        changedKeys: ['env', 'flagged'],
+        mode: 'merge',
+        actorId: 'u_admin',
+        actorRole: 'admin',
+      },
+    });
+    expect(tenantEvents[0]?.id).toMatch(/^evt_/);
+
+    const replaced = await req('admin', 'PATCH', `/v1/admin/sessions/${session.id}/metadata`, {
+      metadata: { flagged: true },
+      mode: 'replace',
+    });
+    expect(replaced.status).toBe(200);
+    expect(tenantEvents[1]?.data).toEqual({
+      metadata: { flagged: true },
+      changedKeys: ['env', 'keep'],
+      mode: 'replace',
+      actorId: 'u_admin',
+      actorRole: 'admin',
+    });
+
+    // Transition history is not used for tags: it only ever holds state transitions.
+    const stored = await storage.getSessionById(TENANT, session.id);
+    expect(stored?.history).toEqual(session.history);
+
+    storage.compareAndSaveSession = async () => false;
+    const conflicted = await req('admin', 'PATCH', `/v1/admin/sessions/${session.id}/metadata`, {
+      metadata: { lost: true },
+    });
+    expect(conflicted.status).toBe(409);
+    for (const denied of ['realCustomer', 'operator', 'auditor']) {
+      await req(denied, 'PATCH', `/v1/admin/sessions/${session.id}/metadata`, {
+        metadata: { hack: true },
+      });
+    }
+    expect(tenantEvents).toHaveLength(2);
+  });
+
+  it('delivers session.metadata_updated on the admin stream, the ride stream and only to operators who may see the ride', async () => {
+    const { server, req, createQuotedSession } = await setupMetadataServer({
+      operatorSessionAccess: 'assigned_only',
+    });
+    const created = await createQuotedSession('realCustomer');
+    const session = (created.res.json.data as { session: CheckoutSession }).session;
+
+    const open = async (path: string, token: string) => {
+      const controller = new AbortController();
+      const res = await server.fetch(
+        new Request(`http://localhost${path}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        }),
+      );
+      expect(res.status).toBe(200);
+      const reader = res.body?.getReader();
+      const decoder = new TextDecoder();
+      let raw = '';
+      const done = (async () => {
+        while (true) {
+          const chunk = await reader?.read();
+          if (!chunk || chunk.done) {
+            break;
+          }
+          raw += decoder.decode(chunk.value, { stream: true });
+        }
+      })().catch(() => {});
+      return {
+        async stop() {
+          controller.abort();
+          await done;
+          return raw;
+        },
+      };
+    };
+
+    const admin = await open('/v1/admin/events/stream', 'admin');
+    const auditor = await open('/v1/admin/events/stream', 'auditor');
+    const operator = await open('/v1/operator/events/stream', 'operator');
+    const rider = await open(`/v1/checkout/sessions/${session.id}/stream`, 'realCustomer');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    const patched = await req('admin', 'PATCH', `/v1/admin/sessions/${session.id}/metadata`, {
+      metadata: { vip: true },
+    });
+    expect(patched.status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    const frame = 'event: session.metadata_updated\n';
+    for (const [name, stream] of [
+      ['admin', admin],
+      ['auditor', auditor],
+      ['rider', rider],
+    ] as const) {
+      const raw = await stream.stop();
+      expect(raw, name).toContain(frame);
+      expect(raw, name).toContain('"changedKeys":["vip"]');
+    }
+    // The workflow offers operators nothing on this ride, so the operator may not see it.
+    expect(await operator.stop()).not.toContain(frame);
   });
 });

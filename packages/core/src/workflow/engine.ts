@@ -6,15 +6,18 @@ import {
   type CheckoutWorkflow,
   CheckoutWorkflowSchema,
   ClientTimestampSchema,
+  REFUND_AMOUNT_PAYLOAD_KEY,
   RESERVED_CONTEXT_KEYS,
   type SessionMetadata,
   SessionMetadataSchema,
   type SessionQuoteSummary,
+  StoredCheckoutWorkflowSchema,
   type TransitionHistoryEntry,
   type WorkflowActor,
   type WorkflowEffect,
   type WorkflowTransition,
   findReservedContextKeys,
+  transitionHasRefundPayment,
 } from './schema';
 
 const RESERVED_CONTEXT_KEY_SET: ReadonlySet<string> = new Set(RESERVED_CONTEXT_KEYS);
@@ -95,6 +98,33 @@ export function validateWorkflow(input: unknown): CheckoutWorkflow {
   return result.data;
 }
 
+/**
+ * Checks a workflow version that is already stored. Only the structural rules apply: a
+ * publish-time rule added after the version was stored must not stop the sessions that use it.
+ * Use `validateWorkflow` for anything that is about to be published, and
+ * `auditWorkflowPublishRules` to list what a stored version would fail today.
+ */
+export function safeValidateStoredWorkflow(
+  input: unknown,
+): { success: true; data: CheckoutWorkflow } | { success: false; error: KinetikValidationError } {
+  const parsed = StoredCheckoutWorkflowSchema.safeParse(input);
+  if (parsed.success) {
+    return { success: true, data: parsed.data };
+  }
+  return {
+    success: false,
+    error: formatWorkflowValidationError(parsed.error.issues),
+  };
+}
+
+export function validateStoredWorkflow(input: unknown): CheckoutWorkflow {
+  const result = safeValidateStoredWorkflow(input);
+  if (!result.success) {
+    throw result.error;
+  }
+  return result.data;
+}
+
 function computeStateTimeoutAt(timestamp: string, afterSeconds: number): string {
   const baseMs = Date.parse(timestamp);
   if (!Number.isFinite(baseMs)) {
@@ -110,7 +140,8 @@ export function createCheckoutSession(
   workflowInput: CheckoutWorkflow,
   params: CreateCheckoutSessionParams,
 ): CreateCheckoutSessionResult {
-  const workflow = validateWorkflow(workflowInput);
+  // The workflow comes from storage or was validated by the caller; see validateStoredWorkflow.
+  const workflow = validateStoredWorkflow(workflowInput);
   const initialNode = workflow.states[workflow.initialState];
   if (!initialNode) {
     throw new KinetikWorkflowError(
@@ -240,6 +271,27 @@ function normalizePayloadSchema(schema: JsonSchemaObject): JsonSchemaObject {
   return schema;
 }
 
+/**
+ * A transition that refunds always takes `refundAmountMinor`, also when its payloadSchema was
+ * stored before that name was required and does not list it. The executor checks the value.
+ */
+function payloadForSchemaCheck(
+  workflow: CheckoutWorkflow,
+  transition: WorkflowTransition,
+  payload: Record<string, unknown>,
+): Record<string, unknown> {
+  if (
+    !Object.hasOwn(payload, REFUND_AMOUNT_PAYLOAD_KEY) ||
+    !transition.payloadSchema ||
+    Object.hasOwn(transition.payloadSchema.properties ?? {}, REFUND_AMOUNT_PAYLOAD_KEY) ||
+    !transitionHasRefundPayment(workflow, transition)
+  ) {
+    return payload;
+  }
+  const { [REFUND_AMOUNT_PAYLOAD_KEY]: _refundAmountMinor, ...rest } = payload;
+  return rest;
+}
+
 function pickContextPayload(
   payload: Record<string, unknown>,
   transition: WorkflowTransition,
@@ -334,7 +386,7 @@ export function canTransition(
     if (candidate.payloadSchema) {
       const validation = validateAgainstJsonSchema(
         normalizePayloadSchema(candidate.payloadSchema),
-        payload,
+        payloadForSchemaCheck(workflow, candidate, payload),
       );
       if (!validation.valid) {
         const summary = validation.errors
@@ -408,7 +460,7 @@ export function getAvailableTransitions(
     if (transition.payloadSchema && payload !== undefined) {
       const validPayload = validateAgainstJsonSchema(
         normalizePayloadSchema(transition.payloadSchema),
-        payload,
+        payloadForSchemaCheck(workflow, transition, payload),
       );
       if (!validPayload.valid) {
         return false;
@@ -553,6 +605,8 @@ export function transitionSession(
 export const WorkflowEngine = {
   validateWorkflow,
   safeValidateWorkflow,
+  validateStoredWorkflow,
+  safeValidateStoredWorkflow,
   createSession: createCheckoutSession,
   canTransition,
   getAvailableTransitions,

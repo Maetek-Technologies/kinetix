@@ -22,7 +22,45 @@ export interface StudioBaseSnapshot {
 export type RebaseArtifactResolution =
   | 'auto_take_remote' // local unchanged vs base, remote changed -> silently adopt remote
   | 'auto_keep_local' // local changed vs base, remote unchanged -> keep local (no conflict)
-  | 'manual_required'; // both changed vs base, OR base unavailable -> user must pick 'local' | 'remote'
+  | 'merge_rules' // RuleSet only: both changed vs base -> merge by rule id; ask only per conflicting rule/field
+  | 'manual_required'; // product/workflow changed on both sides, OR base unavailable -> user must pick 'local' | 'remote'
+
+export type RebaseSide = 'local' | 'remote';
+type CommerceRuleItem = RuleSet['rules'][number];
+
+export type RuleSetMergeConflictReason =
+  | 'both_modified' // same rule or field changed differently on both sides
+  | 'both_added' // same rule id added on both sides with different content
+  | 'local_modified_remote_deleted'
+  | 'local_deleted_remote_modified'
+  | 'both_reordered'; // both sides reordered the existing rules differently
+
+export interface RuleSetMergeConflict {
+  /** Stable key for storing the user's choice: `rule:<id>`, `field:<name>` or `order`. */
+  key: string;
+  kind: 'rule' | 'field' | 'order';
+  /** Rule id, ruleset field name, or `rules` for the order conflict. */
+  id: string;
+  reason: RuleSetMergeConflictReason;
+  /** `undefined` means "deleted / unset" on that side. */
+  local: unknown;
+  remote: unknown;
+  base: unknown;
+}
+
+export interface RuleSetMergeResult {
+  /**
+   * Merged ruleset carrying the remote `version` (and remote audit fields), so publishing it uses
+   * the server's current version for optimistic concurrency. Conflicts without a choice keep the
+   * remote side here; do not publish while `unresolved` is non-empty.
+   */
+  merged: RuleSet;
+  conflicts: RuleSetMergeConflict[];
+  /** Keys of conflicts that have no entry in `choices`. */
+  unresolved: string[];
+  /** Human-readable lines for everything that merged without a prompt. */
+  autoMerged: string[];
+}
 
 export interface RebaseArtifactPlan {
   kind: PublishArtifactKind;
@@ -32,6 +70,8 @@ export interface RebaseArtifactPlan {
   local: Product | RuleSet | CheckoutWorkflow;
   remote: Product | RuleSet | CheckoutWorkflow;
   diffLines: string[];
+  /** Present when `resolution === 'merge_rules'`: the rule-level merge with no choices applied. */
+  ruleSetMerge?: RuleSetMergeResult;
 }
 
 export function stripAuditAndVersion<T extends Product | RuleSet | CheckoutWorkflow>(
@@ -109,16 +149,283 @@ export function buildRebasePlan(
           : undefined;
     }
 
+    const resolution = classifyRebaseArtifact(local, remote, baseItem);
+    if (conflict.kind === 'ruleSet' && resolution === 'manual_required' && baseItem) {
+      const ruleSetMerge = mergeRuleSet(baseItem as RuleSet, local as RuleSet, remote as RuleSet);
+      if (ruleSetMerge) {
+        return {
+          kind: conflict.kind,
+          id: conflict.id,
+          label: conflict.label,
+          resolution: 'merge_rules' as const,
+          local,
+          remote,
+          diffLines: conflict.diffLines,
+          ruleSetMerge,
+        };
+      }
+    }
+
     return {
       kind: conflict.kind,
       id: conflict.id,
       label: conflict.label,
-      resolution: classifyRebaseArtifact(local, remote, baseItem),
+      resolution,
       local,
       remote,
       diffLines: conflict.diffLines,
     };
   });
+}
+
+const RULESET_NON_MERGED_KEYS = new Set([
+  'id',
+  'tenantId',
+  'rules',
+  'version',
+  'createdAt',
+  'createdBy',
+  'updatedAt',
+  'updatedBy',
+]);
+
+function hasUniqueRuleIds(rules: readonly CommerceRuleItem[]): boolean {
+  return new Set(rules.map((rule) => rule.id)).size === rules.length;
+}
+
+/** Relative order of the ids that exist on both lists, taken from `order`. */
+function commonOrder(order: readonly string[], other: ReadonlySet<string>): string {
+  return order.filter((id) => other.has(id)).join('\u0000');
+}
+
+/**
+ * Three-way merge of a RuleSet by rule id.
+ *
+ * - A rule changed, added or deleted on one side only is taken from that side.
+ * - The same change on both sides is taken once.
+ * - A rule changed differently on both sides, changed on one side and deleted on the other, or
+ *   added on both sides with different content is a conflict that needs a per-rule choice.
+ * - Ruleset-level fields (`name`, `currency`, `roundingMode`, `metadata`, …) merge the same way,
+ *   one field at a time.
+ * - Order follows the server; rules that exist only locally are placed after the rule they follow
+ *   locally. When only the local side reordered existing rules, the local order is used instead.
+ *
+ * `choices` maps a conflict `key` to the side to keep. Returns `null` when the rulesets cannot be
+ * merged by rule id (duplicate rule ids), in which case callers fall back to a whole-ruleset choice.
+ */
+export function mergeRuleSet(
+  base: RuleSet,
+  local: RuleSet,
+  remote: RuleSet,
+  choices: Readonly<Record<string, RebaseSide | undefined>> = {},
+): RuleSetMergeResult | null {
+  if (
+    !hasUniqueRuleIds(base.rules) ||
+    !hasUniqueRuleIds(local.rules) ||
+    !hasUniqueRuleIds(remote.rules)
+  ) {
+    return null;
+  }
+
+  const conflicts: RuleSetMergeConflict[] = [];
+  const unresolved: string[] = [];
+  const autoMerged: string[] = [];
+
+  const resolve = (conflict: RuleSetMergeConflict): RebaseSide => {
+    conflicts.push(conflict);
+    const choice = choices[conflict.key];
+    if (choice === 'local' || choice === 'remote') {
+      return choice;
+    }
+    unresolved.push(conflict.key);
+    return 'remote';
+  };
+
+  // Ruleset-level fields
+  const baseRecord = base as unknown as Record<string, unknown>;
+  const localRecord = local as unknown as Record<string, unknown>;
+  const remoteRecord = remote as unknown as Record<string, unknown>;
+  const mergedRecord: Record<string, unknown> = { ...remoteRecord };
+  const fieldKeys = [
+    ...new Set([
+      ...Object.keys(baseRecord),
+      ...Object.keys(localRecord),
+      ...Object.keys(remoteRecord),
+    ]),
+  ]
+    .filter((key) => !RULESET_NON_MERGED_KEYS.has(key))
+    .sort();
+  for (const field of fieldKeys) {
+    const baseJson = stableStringify(baseRecord[field]);
+    const localJson = stableStringify(localRecord[field]);
+    const remoteJson = stableStringify(remoteRecord[field]);
+    let side: RebaseSide = 'remote';
+    if (localJson === remoteJson || localJson === baseJson) {
+      side = 'remote';
+    } else if (remoteJson === baseJson) {
+      side = 'local';
+      autoMerged.push(`${field}: kept local change`);
+    } else {
+      side = resolve({
+        key: `field:${field}`,
+        kind: 'field',
+        id: field,
+        reason: 'both_modified',
+        local: localRecord[field],
+        remote: remoteRecord[field],
+        base: baseRecord[field],
+      });
+    }
+    if (localJson !== baseJson && remoteJson !== baseJson && localJson === remoteJson) {
+      autoMerged.push(`${field}: same change on both sides`);
+    } else if (side === 'remote' && remoteJson !== baseJson && localJson === baseJson) {
+      autoMerged.push(`${field}: took server change`);
+    }
+    const value = side === 'local' ? localRecord[field] : remoteRecord[field];
+    if (value === undefined) {
+      delete mergedRecord[field];
+    } else {
+      mergedRecord[field] = value;
+    }
+  }
+
+  // Rules, by id
+  const baseRules = new Map(base.rules.map((rule) => [rule.id, rule]));
+  const localRules = new Map(local.rules.map((rule) => [rule.id, rule]));
+  const remoteRules = new Map(remote.rules.map((rule) => [rule.id, rule]));
+  const mergedRules = new Map<string, CommerceRuleItem>();
+  const allRuleIds = [
+    ...new Set([
+      ...remote.rules.map((rule) => rule.id),
+      ...local.rules.map((rule) => rule.id),
+      ...base.rules.map((rule) => rule.id),
+    ]),
+  ];
+
+  for (const ruleId of allRuleIds) {
+    const baseRule = baseRules.get(ruleId);
+    const localRule = localRules.get(ruleId);
+    const remoteRule = remoteRules.get(ruleId);
+    const baseJson = stableStringify(baseRule);
+    const localJson = stableStringify(localRule);
+    const remoteJson = stableStringify(remoteRule);
+    const localChanged = localJson !== baseJson;
+    const remoteChanged = remoteJson !== baseJson;
+
+    let side: RebaseSide;
+    if (!localChanged && !remoteChanged) {
+      side = 'remote';
+    } else if (localJson === remoteJson) {
+      side = 'remote';
+      autoMerged.push(`rule ${ruleId}: same change on both sides`);
+    } else if (!localChanged) {
+      side = 'remote';
+      autoMerged.push(
+        `rule ${ruleId}: ${!baseRule ? 'added on server' : !remoteRule ? 'deleted on server' : 'took server change'}`,
+      );
+    } else if (!remoteChanged) {
+      side = 'local';
+      autoMerged.push(
+        `rule ${ruleId}: ${!baseRule ? 'added locally' : !localRule ? 'deleted locally' : 'kept local change'}`,
+      );
+    } else {
+      side = resolve({
+        key: `rule:${ruleId}`,
+        kind: 'rule',
+        id: ruleId,
+        reason: !baseRule
+          ? 'both_added'
+          : !remoteRule
+            ? 'local_modified_remote_deleted'
+            : !localRule
+              ? 'local_deleted_remote_modified'
+              : 'both_modified',
+        local: localRule,
+        remote: remoteRule,
+        base: baseRule,
+      });
+    }
+
+    const chosen = side === 'local' ? localRule : remoteRule;
+    if (chosen) {
+      mergedRules.set(ruleId, chosen);
+    }
+  }
+
+  // Order: one side is the backbone, rules only on the other side go after their predecessor.
+  const baseIds = base.rules.map((rule) => rule.id);
+  const localIds = local.rules.map((rule) => rule.id);
+  const remoteIds = remote.rules.map((rule) => rule.id);
+  const baseIdSet = new Set(baseIds);
+  const localReordered =
+    commonOrder(localIds, baseIdSet) !== commonOrder(baseIds, new Set(localIds));
+  const remoteReordered =
+    commonOrder(remoteIds, baseIdSet) !== commonOrder(baseIds, new Set(remoteIds));
+  let backbone: RebaseSide = 'remote';
+  if (localReordered && !remoteReordered) {
+    backbone = 'local';
+    autoMerged.push('rule order: kept local order');
+  } else if (
+    localReordered &&
+    remoteReordered &&
+    commonOrder(localIds, new Set(remoteIds)) !== commonOrder(remoteIds, new Set(localIds))
+  ) {
+    backbone = resolve({
+      key: 'order',
+      kind: 'order',
+      id: 'rules',
+      reason: 'both_reordered',
+      local: localIds,
+      remote: remoteIds,
+      base: baseIds,
+    });
+  }
+  const backboneIds = backbone === 'local' ? localIds : remoteIds;
+  const otherIds = backbone === 'local' ? remoteIds : localIds;
+  const orderedIds = backboneIds.filter((id) => mergedRules.has(id));
+  const placed = new Set(orderedIds);
+  otherIds.forEach((id, index) => {
+    if (!mergedRules.has(id) || placed.has(id)) {
+      return;
+    }
+    let insertAt = 0;
+    for (let prev = index - 1; prev >= 0; prev -= 1) {
+      const at = orderedIds.indexOf(otherIds[prev] as string);
+      if (at >= 0) {
+        insertAt = at + 1;
+        break;
+      }
+    }
+    orderedIds.splice(insertAt, 0, id);
+    placed.add(id);
+  });
+
+  const merged = {
+    ...mergedRecord,
+    id: remote.id,
+    version: remote.version,
+    rules: orderedIds.map((id) => mergedRules.get(id) as CommerceRuleItem),
+  } as unknown as RuleSet;
+
+  return { merged, conflicts, unresolved, autoMerged };
+}
+
+const MERGE_CONFLICT_REASON_TEXT: Record<RuleSetMergeConflictReason, string> = {
+  both_modified: 'changed differently locally and on the server',
+  both_added: 'added both locally and on the server with different content',
+  local_modified_remote_deleted: 'changed locally, deleted on the server',
+  local_deleted_remote_modified: 'deleted locally, changed on the server',
+  both_reordered: 'rules reordered differently locally and on the server',
+};
+
+export function describeRuleSetMergeConflict(conflict: RuleSetMergeConflict): string {
+  const subject =
+    conflict.kind === 'rule'
+      ? `Rule ${conflict.id}`
+      : conflict.kind === 'field'
+        ? `Field ${conflict.id}`
+        : 'Rule order';
+  return `${subject}: ${MERGE_CONFLICT_REASON_TEXT[conflict.reason]}`;
 }
 
 function normalizeForStableJson(value: unknown): unknown {

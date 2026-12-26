@@ -100,6 +100,7 @@ export function createMultiIdpAuth(config: MultiIdpAuthConfig): KinetikAuthConfi
           tenantId: identity.tenantId,
           identity: { provider: identity.provider, subject: identity.subject },
           metadata: identity.metadata,
+          ...(identity.expiresAt !== undefined ? { expiresAt: identity.expiresAt } : {}),
         };
       }
 
@@ -169,6 +170,7 @@ export function createMultiIdpAuth(config: MultiIdpAuthConfig): KinetikAuthConfi
         tenantId: identity.tenantId,
         identity: { provider: identity.provider, subject: identity.subject },
         metadata: identity.metadata,
+        ...(identity.expiresAt !== undefined ? { expiresAt: identity.expiresAt } : {}),
       };
     },
   };

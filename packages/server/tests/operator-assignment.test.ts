@@ -1109,3 +1109,80 @@ describe('maxActiveSessionsPerOperator', () => {
     ).toBe(200);
   });
 });
+
+describe('authorizeSession sees the event and payload (rideshare-test-5 #143)', () => {
+  it('lets a hook refuse a back-office ASSIGN_OPERATOR to an id that is not an approved driver', async () => {
+    const approvedDrivers = new Set(['drv_A', 'drv_B']);
+    const seen: Array<{ action: string; event?: string; payload?: Record<string, unknown> }> = [];
+    const h = await createHarness({
+      authorizeSession: ({ action, event, payload }) => {
+        seen.push({ action, event, payload });
+        if (action === 'event' && event === 'CLAIM' && typeof payload?.operatorId === 'string') {
+          return approvedDrivers.has(payload.operatorId);
+        }
+        return true;
+      },
+    });
+    const created = await h.req('alice', 'POST', '/v1/checkout/sessions', {
+      productId: 'prod_ride',
+    });
+    const sessionId = created.body.data.session?.id as string;
+
+    const refused = await h.req('admin', 'POST', `/v1/checkout/sessions/${sessionId}/events`, {
+      event: 'CLAIM',
+      payload: { operatorId: 'not_a_driver' },
+    });
+    expect(refused.status).toBe(404);
+    expect(refused.body.error?.code).toBe('SESSION_NOT_FOUND');
+    const untouched = await h.storage.getSessionById(TENANT, sessionId);
+    expect(untouched?.currentState).toBe('Searching');
+    expect(untouched?.operatorId).toBeUndefined();
+
+    const allowed = await h.req('admin', 'POST', `/v1/checkout/sessions/${sessionId}/events`, {
+      event: 'CLAIM',
+      payload: { operatorId: 'drv_B' },
+    });
+    expect(allowed.status).toBe(200);
+    expect(allowed.body.data.session?.operatorId).toBe('drv_B');
+
+    expect(seen.filter((entry) => entry.action === 'event')).toEqual([
+      { action: 'event', event: 'CLAIM', payload: { operatorId: 'not_a_driver' } },
+      { action: 'event', event: 'CLAIM', payload: { operatorId: 'drv_B' } },
+    ]);
+    // Other actions never carry an event or payload.
+    await h.req('admin', 'GET', `/v1/checkout/sessions/${sessionId}`);
+    const read = seen.at(-1);
+    expect(read).toEqual({ action: 'read', event: undefined, payload: undefined });
+  });
+
+  it('passes an empty payload when none is sent and still answers 400 for a malformed body', async () => {
+    const seen: Array<{ event?: string; payload?: Record<string, unknown> }> = [];
+    const h = await createHarness({
+      authorizeSession: ({ action, event, payload }) => {
+        if (action === 'event') {
+          seen.push({ event, payload });
+        }
+        return true;
+      },
+    });
+    const created = await h.req('alice', 'POST', '/v1/checkout/sessions', {
+      productId: 'prod_ride',
+    });
+    const sessionId = created.body.data.session?.id as string;
+
+    const missingEvent = await h.req('drv_A', 'POST', `/v1/checkout/sessions/${sessionId}/events`, {
+      payload: { a: 1 },
+    });
+    expect(missingEvent.status).toBe(400);
+    expect(missingEvent.body.error?.code).toBe('MISSING_EVENT');
+
+    const claimed = await h.req('drv_A', 'POST', `/v1/checkout/sessions/${sessionId}/events`, {
+      event: 'CLAIM',
+    });
+    expect(claimed.status).toBe(200);
+    expect(seen).toEqual([
+      { event: undefined, payload: { a: 1 } },
+      { event: 'CLAIM', payload: {} },
+    ]);
+  });
+});

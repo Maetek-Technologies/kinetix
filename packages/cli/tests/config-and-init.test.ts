@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -8,6 +8,7 @@ import {
   getKinetikConfigJsonSchema,
   loadKinetikConfig,
   runInitCommand,
+  runValidateCommand,
 } from '../src';
 
 const tempDirs: string[] = [];
@@ -58,6 +59,47 @@ describe('kinetik.config.json & init', () => {
 
     const disk = JSON.parse(readFileSync(loaded.configPath, 'utf8')) as { namespace: string };
     expect(disk.namespace).toBe('@other-name');
+  });
+
+  it('creates the configured domain directories so a fresh project validates under --strict', () => {
+    const dir = makeTempDir();
+    const result = runInitCommand({ cwd: dir, name: 'fresh' });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      return;
+    }
+    const expectedDirs = [
+      'config/products',
+      'config/rulesets',
+      'config/workflows',
+      'config/screens',
+    ].map((rel) => path.join(dir, rel));
+    expect(result.createdDirs).toEqual(expectedDirs);
+    for (const created of expectedDirs) {
+      expect(statSync(created).isDirectory()).toBe(true);
+      // Keeps the otherwise-empty directory in version control.
+      expect(existsSync(path.join(created, '.gitkeep'))).toBe(true);
+    }
+
+    const strict = runValidateCommand({ cwd: dir, strict: true });
+    expect(strict.ok).toBe(true);
+    expect(strict.checkedFiles).toBe(1);
+    expect(strict.warnings).toEqual([]);
+    expect(strict.notes.map((n) => n.code)).toEqual([
+      'DOMAIN_DIR_EMPTY',
+      'DOMAIN_DIR_EMPTY',
+      'DOMAIN_DIR_EMPTY',
+      'DOMAIN_DIR_EMPTY',
+    ]);
+
+    // Re-running with --force leaves existing directories (and their files) alone.
+    writeFileSync(path.join(dir, 'config/products/keep.json'), '{}');
+    const again = runInitCommand({ cwd: dir, name: 'fresh', force: true });
+    expect(again.ok).toBe(true);
+    if (again.ok) {
+      expect(again.createdDirs).toEqual([]);
+    }
+    expect(existsSync(path.join(dir, 'config/products/keep.json'))).toBe(true);
   });
 
   it('infers namespace from package.json scope/name and falls back to @<name> without package.json', () => {

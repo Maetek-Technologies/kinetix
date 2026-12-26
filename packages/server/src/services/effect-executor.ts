@@ -465,19 +465,25 @@ export function syncAggregatePaymentFields(context: Record<string, unknown>): vo
   }
 }
 
+/** Merges the metered usage in a payload into `target` and returns the payload keys it used. */
 function applyPayloadMetrics(
   target: Record<string, unknown>,
   payload: Record<string, unknown>,
-): void {
+): string[] {
+  const applied: string[] = [];
   if (typeof payload.actualDistanceMiles === 'number') {
     target.distanceMiles = payload.actualDistanceMiles;
+    applied.push('actualDistanceMiles');
   }
   if (typeof payload.actualDurationMinutes === 'number') {
     target.durationMinutes = payload.actualDurationMinutes;
+    applied.push('actualDurationMinutes');
   }
   if (isPlainRecord(payload.actualMetrics)) {
     Object.assign(target, payload.actualMetrics);
+    applied.push('actualMetrics');
   }
+  return applied;
 }
 
 function requireAmount(...candidates: unknown[]): number {
@@ -935,7 +941,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         const mergedMetrics: Record<string, unknown> = isPlainRecord(context.finalMetrics)
           ? { ...context.finalMetrics }
           : { ...(storedQuote.cartContext.metrics ?? {}) };
-        applyPayloadMetrics(mergedMetrics, payload);
+        const operatorMetricsKeys = applyPayloadMetrics(mergedMetrics, payload);
         if (input.resolveFinalMetrics) {
           const updatedSession = buildSessionSnapshot();
           const resolvedMetrics = await input.resolveFinalMetrics({
@@ -1011,6 +1017,9 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             finalTotalMinor: recalculated.totalMinor,
             tipMinor,
             finalChargeMinor,
+            // Only OPERATOR_METRICS_PAYLOAD_KEYS are read; false means the payload changed nothing.
+            operatorMetricsApplied: operatorMetricsKeys.length > 0,
+            operatorMetricsKeys,
           },
         });
         break;
@@ -1641,6 +1650,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
         const paymentIntentId = asString(context.paymentIntentId);
         if (!paymentIntentId) {
           context.cancellationFeeMinor = 0;
+          context.cancellationFeeBasis = 'server';
           effectsExecuted.push({
             type: effect.type,
             status: 'skipped',
@@ -1648,6 +1658,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
               reason: 'No paymentIntentId on session context',
               mode,
               cancellationFeeMinor: 0,
+              cancellationFeeBasis: 'server',
               elapsedSeconds,
               elapsedSource,
             },
@@ -1702,6 +1713,8 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             entryFromIntent(intent, existingEntry?.kind ?? 'hold', existingEntry),
           );
           context.cancellationFeeMinor = intent.capturedAmountMinor;
+          // A fee that rests on the phone's clock is a claim, not proof: mark it for review.
+          context.cancellationFeeBasis = elapsedSource;
           syncAggregatePaymentFields(context);
           if (hasReservation()) {
             await inventory.unlock();
@@ -1718,6 +1731,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
               status: intent.status,
               capturedAmountMinor: intent.capturedAmountMinor,
               cancellationFeeMinor: intent.capturedAmountMinor,
+              cancellationFeeBasis: elapsedSource,
               currency: intent.currency,
               reason: captureReason,
               mode,
@@ -1734,6 +1748,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
               status: intent.status,
               capturedAmountMinor: intent.capturedAmountMinor,
               cancellationFeeMinor: intent.capturedAmountMinor,
+              cancellationFeeBasis: elapsedSource,
               requestedFeeMinor: applicableFeeMinor,
               elapsedSeconds,
               elapsedSource,
@@ -1767,6 +1782,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
           entryFromIntent(intent, existingEntry?.kind ?? 'hold', existingEntry),
         );
         context.cancellationFeeMinor = 0;
+        context.cancellationFeeBasis = 'server';
         syncAggregatePaymentFields(context);
         if (hasReservation()) {
           await inventory.unlock();
@@ -1797,6 +1813,7 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
             paymentIntentId: intent.id,
             status: intent.status,
             cancellationFeeMinor: 0,
+            cancellationFeeBasis: 'server',
             elapsedSeconds,
             elapsedSource,
             anchorTimestamp,
@@ -1809,9 +1826,12 @@ export async function executeEffects(input: ExecuteEffectsInput): Promise<Execut
       case 'REFUND_PAYMENT': {
         const payloadRefundAmount = trustedBackOffice ? payload.refundAmountMinor : undefined;
         if (trustedBackOffice && payloadRefundAmount === undefined) {
-          const matchedKey = AMBIGUOUS_REFUND_PAYLOAD_KEYS.find(
-            (key) => Object.hasOwn(payload, key) && payload[key] !== undefined,
-          );
+          // Any number in the payload may be meant as an amount. Without "refundAmountMinor" it
+          // would be ignored and the whole charge refunded, so refuse instead of guessing.
+          const matchedKey =
+            AMBIGUOUS_REFUND_PAYLOAD_KEYS.find(
+              (key) => Object.hasOwn(payload, key) && payload[key] !== undefined,
+            ) ?? Object.keys(payload).find((key) => typeof payload[key] === 'number');
           if (matchedKey) {
             throw new KinetikWorkflowError(
               'INVALID_TRANSITION_PAYLOAD',

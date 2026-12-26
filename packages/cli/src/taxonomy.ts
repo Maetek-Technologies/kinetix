@@ -96,6 +96,7 @@ export const KINETIK_UI_TAXONOMY: readonly ComponentTaxonomyEntry[] = [
       columns: true,
       getRowKey: true,
       onRowSelect: true,
+      selectedRowKey: true,
       onExport: true,
       swipeActions: true,
       emptyMessage: true,
@@ -103,7 +104,7 @@ export const KINETIK_UI_TAXONOMY: readonly ComponentTaxonomyEntry[] = [
       className: true,
     },
     adaptations: {
-      web: 'Responsive HTML table with single-column sorting and row selection.',
+      web: 'Responsive HTML table with single-column sorting and row selection (`selectedRowKey` marks the current row with `aria-current`).',
       desktop:
         'High-density table with Shift+click multi-sort, keyboard navigation, and Export button.',
       mobile: 'Stacked <ul> list with >= 48px touch targets and inline swipe action buttons.',
@@ -188,6 +189,8 @@ export const KINETIK_UI_TAXONOMY: readonly ComponentTaxonomyEntry[] = [
       onChange: true,
       onSubmit: true,
       submitLabel: true,
+      hideSubmit: true,
+      formId: true,
       disabled: true,
       className: true,
     },

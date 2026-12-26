@@ -9,18 +9,8 @@ import { createOidcJwksVerifier } from '@maetek/kinetik-server';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import pg from 'pg';
 import { type MetroRideTokenSet, createMetroRideApp } from './app';
+import { resolveCorsOrigins } from './cors';
 import { DEMO_TOKENS, METRORIDE_TENANT_ID } from './metroride-config';
-
-function parseCorsOrigins(raw: string | undefined): string[] | undefined {
-  if (!raw) {
-    return undefined;
-  }
-  const origins = raw
-    .split(',')
-    .map((origin) => origin.trim())
-    .filter(Boolean);
-  return origins.length > 0 ? origins : undefined;
-}
 
 function resolveTokens(isProduction: boolean): MetroRideTokenSet | undefined {
   const admin = process.env.KINETIK_ADMIN_TOKEN?.trim() || undefined;
@@ -48,7 +38,10 @@ async function main() {
   const port = Number(process.env.PORT ?? 4000);
   const isProduction = process.env.NODE_ENV === 'production';
   const databaseUrl = process.env.DATABASE_URL?.trim();
-  const corsOrigins = parseCorsOrigins(process.env.CORS_ORIGINS);
+  const corsOrigins = resolveCorsOrigins({
+    corsOriginsEnv: process.env.CORS_ORIGINS,
+    isProduction,
+  });
   const tokens = resolveTokens(isProduction);
 
   let pool: pg.Pool | null = null;
@@ -115,6 +108,11 @@ async function main() {
     console.log(
       `Kinetik MetroRide API listening on http://0.0.0.0:${info.port} (storage=${storage ? 'postgres' : 'memory'}, payments=${payments ? 'stripe' : 'memory'}, tenant=${METRORIDE_TENANT_ID}, auth=${activeRoles}, cors=${corsOrigins?.length ?? 0})`,
     );
+    if (!isProduction && !process.env.CORS_ORIGINS?.trim()) {
+      console.log(
+        'CORS_ORIGINS is not set: allowing the local reference apps (localhost/127.0.0.1 :1420-:1422 and Tauri webviews). Set CORS_ORIGINS to override.',
+      );
+    }
     if (!isProduction && !tokens) {
       console.log(
         `Local demo tokens -> admin: ${DEMO_TOKENS.admin}, auditor: ${DEMO_TOKENS.auditor}, rider: ${DEMO_TOKENS.rider}, driver: ${DEMO_TOKENS.driver}`,

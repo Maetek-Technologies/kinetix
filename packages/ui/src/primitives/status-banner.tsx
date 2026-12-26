@@ -1,5 +1,6 @@
 import { KINETIK_TOKENS, type KinetikUiTarget } from '@maetek/kinetik-tokens';
 import { useKinetikTarget } from '../target-provider';
+import { KINETIK_SECONDARY_BUTTON_STYLE } from './styles';
 
 export type KinetikBannerStatus = 'info' | 'success' | 'warning' | 'error' | 'offline';
 
@@ -105,10 +106,10 @@ export function KinetikStatusBanner({
           type="button"
           onClick={onAction}
           style={{
+            ...KINETIK_SECONDARY_BUTTON_STYLE,
             minHeight: preset.controlMinHeight,
             minWidth: resolvedTarget === 'mobile' ? KINETIK_TOKENS.touch.minTarget : undefined,
             padding: `0 ${KINETIK_TOKENS.spacing.sm}`,
-            cursor: 'pointer',
           }}
         >
           {actionLabel}

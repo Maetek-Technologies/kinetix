@@ -11,6 +11,8 @@ Mobile- and tablet-first Tauri v2 fulfillment app wired to `crates/tauri-plugin-
 - **Dispatch Queue & Active Trips:** Powered by `client.listSessions()`, showing incoming `PreAuthHold` offers and active `drv_42` trips with one-click select/resume.
 - **Fulfillment Controls & Offline Sync:** `Accept Dispatch` (`OPERATOR_ASSIGNED` → `ASSIGN_OPERATOR` effect), `Start Trip`, `Cancel Dispatch` (free operator cancel policy), GPS ping/watch streaming, and FIFO offline tunnel queue (`crates/tauri-plugin-kinetik` with `build.rs`, `permissions/default.toml` / `"kinetik:default"`, `record_command_attempt`, and `get_queue_status`). `src/offline/queue.ts` adopts `createTauriOfflineQueueBridge`, `isTauriRuntime`, `createOfflineCommandQueue`, and `flushOfflineQueue` from `@maetek/kinetik-client` (exposing `tauriQueueBridge.getQueueStatus()` backed by `plugin:kinetik|get_queue_status`).
 
+> **Local server and CORS:** `pnpm --filter @maetek/kinetik-example-rideshare start` (non-production) allows this app's dev origin (`http://localhost:1421`) by default. If you set `CORS_ORIGINS` on the server, serve the app from another host/port, or run the server with `NODE_ENV=production`, add the app's origin to `CORS_ORIGINS` or every request fails with "Failed to fetch".
+
 ## Commands
 
 ```bash
